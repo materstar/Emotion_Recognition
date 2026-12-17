@@ -1,11 +1,11 @@
-const CACHE_NAME = 'emotion-hud-v4';
+const CACHE_NAME = 'emotion-hud-v5';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './themes.js',
-  './qrcode.js',
-  './app.js',
+  './styles.css?v=5',
+  './themes.js?v=5',
+  './qrcode.js?v=5',
+  './app.js?v=5',
   './manifest.json',
   './icon.svg'
 ];
@@ -29,7 +29,13 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // 让浏览器原生媒体管道直接处理 MP4 与 HTTP Range (206) 请求，确保 iOS Safari 视频与原声 100% 流畅播放
+
+  // 仅处理同源请求；跨域 CDN 备用源直接交给浏览器网络栈，避免 Service Worker 拦截挂起
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // 让浏览器原生媒体管道直接处理 MP4 与 HTTP Range (206) 请求
   if (req.headers.has('range') || url.pathname.endsWith('.mp4')) {
     return;
   }
@@ -46,7 +52,9 @@ self.addEventListener('fetch', (event) => {
         const hit = await cache.match(req);
         if (hit) return hit;
         const resp = await fetch(req);
-        if (resp && resp.status === 200) cache.put(req, resp.clone());
+        if (resp && resp.status === 200) {
+          cache.put(req, resp.clone()).catch(() => {});
+        }
         return resp;
       })
     );
@@ -56,9 +64,9 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.status === 200 && url.origin === self.location.origin) {
+        if (resp && resp.status === 200) {
           const copy = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
         }
         return resp;
       })

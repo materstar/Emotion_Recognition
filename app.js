@@ -1,7 +1,7 @@
 /**
  * app.js
  * 端侧 60FPS 实时微表情与声纹情绪遥测控制器（真机摄像头 + 任意视频统一原生推理）
- * - MediaPipe Face Landmarker 多镜像自动回退加载 (本地 ./vendor -> 国内友好 CDN / HF-Mirror -> 光学降级)
+ * - MediaPipe Face Landmarker 多镜像流式加载 (同源 ./vendor 无条件优先 + 分块超时重置 + 实时百分比进度 + 即时追踪先行兜底)
  * - Web Audio API 实时音频波形 & 高频声带紧绷度 (950Hz~3600Hz) 多模态声纹融合（支持真机麦克风与任意视频原声）
  * - 动态变色头部追踪圆圈 + 折线箭头胶囊 (带独立 EMA 滞后平滑，自动适配 cover/contain 任意长宽比视频)
  * - 100% 堆叠面积图 (零接缝分层样条绘制 + 色块内动态中文标签 + 右缘实时游标圆点)
@@ -37,10 +37,13 @@
     faceLandmarker: null,
     mpLoading: false,
     mpReady: false,
+    mpDelegate: '',
+    mpStatusText: '正在准备端侧模型...',
     useOpticalFallback: false,
     lastMpTimestamp: 0,
     lastVideoTime: -1,
     lastInferenceMs: 0,
+    faceLostSec: 1,
 
     videoReady: false,
     mediaStream: null,
@@ -270,18 +273,78 @@
     }
   }
 
-  async function probeUrl(url, timeoutMs = 1800) {
-    if (location.protocol !== 'http:' && location.protocol !== 'https:') return false;
+  function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label || '操作'}超时 (${ms}ms)`)), ms);
+      promise.then(
+        (val) => { clearTimeout(timer); resolve(val); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
+  async function fetchBytesWithProgress(url, expectedBytes, stallMs, onPct) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => ctrl.abort(), stallMs);
+    };
+    armStall();
+
     try {
-      const res = await fetch(url, { method: 'HEAD', signal: ctrl.signal });
-      clearTimeout(timer);
-      return res.ok;
-    } catch (_) {
-      clearTimeout(timer);
-      return false;
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const total = Number(res.headers.get('Content-Length')) || expectedBytes || 0;
+      if (!res.body || !res.body.getReader) {
+        const buf = await res.arrayBuffer();
+        clearTimeout(stallTimer);
+        if (onPct) onPct(1);
+        return new Uint8Array(buf);
+      }
+
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      let lastReportMs = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        armStall();
+        chunks.push(value);
+        received += value.byteLength;
+        const now = performance.now();
+        if (onPct && now - lastReportMs > 90) {
+          lastReportMs = now;
+          const denom = Math.max(total, received, expectedBytes || 1);
+          onPct(Math.min(0.99, received / denom));
+        }
+      }
+      clearTimeout(stallTimer);
+
+      const out = new Uint8Array(received);
+      let offset = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], offset);
+        offset += chunks[i].byteLength;
+      }
+      if (out.byteLength < 50000) {
+        throw new Error('文件体积异常');
+      }
+      if (onPct) onPct(1);
+      return out;
+    } catch (err) {
+      if (stallTimer) clearTimeout(stallTimer);
+      throw err;
     }
+  }
+
+  function updateMpProgress(text) {
+    state.mpStatusText = text;
+    refreshActiveEngineBadge();
   }
 
   let mpInitPromise = null;
@@ -292,88 +355,149 @@
 
     state.mpLoading = true;
     mpInitPromise = (async () => {
-      if (state.mode !== 'idle') {
-        setEngineStatus('loading', '正在加载端侧 52 维微表情模型...');
-      }
-
-      const hasLocalVendor = await probeUrl('./vendor/face_landmarker.task', 1500);
-      const hasLocalBundle = hasLocalVendor && await probeUrl('./vendor/vision_bundle.mjs', 1500);
+      updateMpProgress('正在连接端侧视觉引擎...');
 
       const bundleSources = [];
-      if (hasLocalBundle) {
+      if (location.protocol === 'https:' || location.protocol === 'http:') {
         bundleSources.push({
           mjs: new URL('./vendor/vision_bundle.mjs', location.href).href,
           wasm: new URL('./vendor/wasm', location.href).href,
-          tag: '本地自托管'
+          tag: '同源引擎',
+          timeoutMs: 20000,
+          stallMs: 14000
         });
       }
       bundleSources.push(
         {
-          mjs: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-          wasm: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'Fastly CDN'
-        },
-        {
           mjs: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
           wasm: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'Unpkg CDN'
+          tag: 'Unpkg',
+          timeoutMs: 8000,
+          stallMs: 7000
         },
         {
           mjs: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
           wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'jsDelivr'
+          tag: 'jsDelivr',
+          timeoutMs: 8000,
+          stallMs: 7000
+        },
+        {
+          mjs: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+          wasm: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
+          tag: 'Fastly',
+          timeoutMs: 7000,
+          stallMs: 6500
         }
       );
 
-      const modelUrls = [];
-      if (hasLocalVendor) {
-        modelUrls.push(new URL('./vendor/face_landmarker.task', location.href).href);
+      const modelSources = [];
+      if (location.protocol === 'https:' || location.protocol === 'http:') {
+        modelSources.push({
+          url: new URL('./vendor/face_landmarker.task', location.href).href,
+          tag: '同源模型',
+          stallMs: 14000
+        });
       }
-      modelUrls.push(
-        'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
-        'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
-        'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
+      modelSources.push(
+        {
+          url: 'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
+          tag: '国内镜像1',
+          stallMs: 8500
+        },
+        {
+          url: 'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
+          tag: '国内镜像2',
+          stallMs: 8500
+        },
+        {
+          url: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+          tag: 'Google源',
+          stallMs: 6000
+        }
       );
 
       let visionModule = null;
       let fileset = null;
+      let wasmBlobUrl = null;
 
       for (const src of bundleSources) {
         try {
-          if (state.mode !== 'idle') setEngineStatus('loading', `加载视觉引擎 (${src.tag})...`);
-          visionModule = await import(src.mjs);
-          fileset = await visionModule.FilesetResolver.forVisionTasks(src.wasm);
+          updateMpProgress(`正在加载视觉运行时 (${src.tag})...`);
+          visionModule = await withTimeout(import(src.mjs), src.timeoutMs, `${src.tag} mjs`);
+          fileset = await withTimeout(
+            visionModule.FilesetResolver.forVisionTasks(src.wasm),
+            src.timeoutMs,
+            `${src.tag} resolver`
+          );
+          if (fileset && fileset.wasmBinaryPath) {
+            const wasmBytes = await fetchBytesWithProgress(
+              fileset.wasmBinaryPath,
+              9600000,
+              src.stallMs,
+              (r) => updateMpProgress(`正在加载 52 维视觉核心 ${Math.max(1, Math.round(r * 68))}%...`)
+            );
+            wasmBlobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+          }
           break;
         } catch (err) {
-          console.warn('[MediaPipe] Bundle mirror failed:', src.tag, err);
+          console.warn('[MediaPipe] Bundle/WASM mirror failed:', src.tag, err);
+          visionModule = null;
+          fileset = null;
         }
       }
 
+      let modelBytes = null;
       if (visionModule && fileset) {
-        for (const modelPath of modelUrls) {
+        for (const mSrc of modelSources) {
+          try {
+            modelBytes = await fetchBytesWithProgress(
+              mSrc.url,
+              3760000,
+              mSrc.stallMs,
+              (r) => updateMpProgress(`正在加载 52 维微表情模型 ${68 + Math.round(r * 30)}%...`)
+            );
+            break;
+          } catch (err) {
+            console.warn('[MediaPipe] Model mirror failed:', mSrc.tag, err);
+          }
+        }
+      }
+
+      if (visionModule && fileset && modelBytes) {
+        const localFileset = wasmBlobUrl
+          ? Object.assign({}, fileset, { wasmBinaryPath: wasmBlobUrl })
+          : fileset;
+
+        for (const fsCandidate of (wasmBlobUrl ? [localFileset, fileset] : [fileset])) {
           for (const delegate of ['GPU', 'CPU']) {
             try {
-              if (state.mode !== 'idle') setEngineStatus('loading', `初始化面部网格 (${delegate})...`);
-              state.faceLandmarker = await visionModule.FaceLandmarker.createFromOptions(fileset, {
-                baseOptions: {
-                  modelAssetPath: modelPath,
-                  delegate
-                },
-                runningMode: 'VIDEO',
-                numFaces: 1,
-                minFaceDetectionConfidence: 0.32,
-                minFacePresenceConfidence: 0.32,
-                minTrackingConfidence: 0.30,
-                outputFaceBlendshapes: true,
-                outputFacialTransformationMatrixes: false
-              });
+              updateMpProgress(`正在编译端侧神经网格 (${delegate})...`);
+              state.faceLandmarker = await withTimeout(
+                visionModule.FaceLandmarker.createFromOptions(fsCandidate, {
+                  baseOptions: {
+                    modelAssetBuffer: new Uint8Array(modelBytes),
+                    delegate
+                  },
+                  runningMode: 'VIDEO',
+                  numFaces: 1,
+                  minFaceDetectionConfidence: 0.32,
+                  minFacePresenceConfidence: 0.32,
+                  minTrackingConfidence: 0.30,
+                  outputFaceBlendshapes: true,
+                  outputFacialTransformationMatrixes: false
+                }),
+                delegate === 'GPU' ? 7000 : 10000,
+                `FaceLandmarker ${delegate}`
+              );
               state.mpReady = true;
+              state.mpDelegate = delegate;
               state.mpLoading = false;
               state.useOpticalFallback = false;
               refreshActiveEngineBadge();
               return true;
             } catch (err) {
-              console.warn('[MediaPipe] Model/delegate attempt failed:', modelPath, delegate, err);
+              console.warn('[MediaPipe] Compile attempt failed:', delegate, err);
             }
           }
         }
@@ -381,7 +505,9 @@
 
       state.mpLoading = false;
       state.useOpticalFallback = true;
-      setEngineStatus('warn', '离线轻量视觉引擎');
+      mpInitPromise = null;
+      state.mpStatusText = '轻量即时视觉引擎运行中';
+      refreshActiveEngineBadge();
       return false;
     })();
 
@@ -389,13 +515,25 @@
   }
 
   function refreshActiveEngineBadge() {
-    if (state.mode === 'live') {
-      setEngineStatus('', state.mpReady ? '端侧 52 维微表情实时推理中' : '正在初始化端侧引擎...', state.mpReady);
-    } else if (state.mode === 'video') {
-      setEngineStatus('', state.mpReady ? `端侧实时推理中 · ${state.videoLabel}` : `正在加载模型 · ${state.videoLabel}`, state.mpReady);
-    } else if (state.mpReady) {
-      setEngineStatus('', '端侧 52 维微表情引擎已就绪', false);
+    if (state.mpReady) {
+      const tag = state.mpDelegate ? ` (${state.mpDelegate})` : '';
+      if (state.mode === 'live') {
+        setEngineStatus('', `端侧 52 维微表情实时推理中${tag}`, true);
+      } else if (state.mode === 'video') {
+        setEngineStatus('', `端侧实时推理中 · ${state.videoLabel}`, true);
+      } else {
+        setEngineStatus('', `端侧 52 维微表情引擎已就绪${tag}`, false);
+      }
+      return;
     }
+
+    if (state.mpLoading) {
+      const suffix = state.mode !== 'idle' ? ' · 即时追踪已开启' : '';
+      setEngineStatus('loading', `${state.mpStatusText}${suffix}`, false);
+      return;
+    }
+
+    setEngineStatus('warn', state.mpStatusText || '轻量即时视觉引擎运行中', false);
   }
 
   function resetTelemetrySession() {
@@ -774,6 +912,7 @@
         state.prevHeadNx = nx;
         state.prevHeadNy = ny;
         state.targetHead = { nx, ny, nr };
+        state.faceLostSec = 0;
         state.faceDetected = true;
 
         const blendMap = {};
@@ -815,7 +954,10 @@
         state.targetRatios = evaluated.ratios;
         state.targetIntensity = evaluated.intensity;
       } else {
-        state.faceDetected = false;
+        state.faceLostSec = (state.faceLostSec || 0) + frameDt;
+        if (state.faceLostSec >= 0.42) {
+          state.faceDetected = false;
+        }
         state.jawSpeed *= 0.8;
         const decayed = stepNoFaceInertia(
           state.targetRatios,
@@ -830,9 +972,7 @@
       return;
     }
 
-    if (state.useOpticalFallback) {
-      runOpticalFallback(video, audio, frameDt);
-    }
+    runOpticalFallback(video, audio, frameDt);
   }
 
   function runOpticalFallback(video, audio, frameDt) {
