@@ -1,4 +1,4 @@
-const CACHE_NAME = 'emotion-hud-v1';
+const CACHE_NAME = 'emotion-hud-v2';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -29,6 +29,10 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+  if (req.headers.has('range') || url.pathname.endsWith('.mp4')) {
+    return;
+  }
+
   const isModelOrWasm =
     url.pathname.endsWith('.task') ||
     url.pathname.endsWith('.wasm') ||
@@ -41,7 +45,7 @@ self.addEventListener('fetch', (event) => {
         const hit = await cache.match(req);
         if (hit) return hit;
         const resp = await fetch(req);
-        if (resp && resp.ok) cache.put(req, resp.clone());
+        if (resp && resp.status === 200) cache.put(req, resp.clone());
         return resp;
       })
     );
@@ -51,7 +55,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.ok && url.origin === self.location.origin) {
+        if (resp && resp.status === 200 && url.origin === self.location.origin) {
           const copy = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(req, copy));
         }

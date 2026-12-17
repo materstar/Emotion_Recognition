@@ -40,7 +40,6 @@ html, body {
   background: radial-gradient(circle at 50% 35%, rgba(68, 206, 155, 0.08), transparent 62%), var(--bg-outer);
 }
 
-/* 9:16 核心视窗：大屏居中投屏，移动端铺满全屏 */
 #hud-shell {
   position: relative;
   width: 100%;
@@ -62,7 +61,6 @@ html, body {
   }
 }
 
-/* ================= 上半屏：前置摄像头与人脸圆圈层 ================= */
 #camera-stage {
   position: relative;
   width: 100%;
@@ -81,6 +79,16 @@ html, body {
 
 #camera-video.no-mirror {
   transform: none;
+}
+
+#demo-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  background: #000000;
 }
 
 #face-overlay-canvas {
@@ -160,6 +168,10 @@ html, body {
 
 .icon-btn:active {
   transform: scale(0.91);
+}
+
+.btn-glyph {
+  pointer-events: none;
 }
 
 .icon-btn.active-mic {
@@ -323,6 +335,30 @@ html, body {
   border-radius: 8px;
   padding: 6px 8px;
   text-align: left;
+}
+
+.floating-sound-btn {
+  position: absolute;
+  left: 10px;
+  bottom: 38px;
+  z-index: 16;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 22, 32, 0.85);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f3f4f6;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.floating-sound-btn.muted-warn {
+  border-color: rgba(246, 205, 76, 0.65);
+  color: #f6cd4c;
 }
 
 .floating-live-btn {

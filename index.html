@@ -27,6 +27,16 @@
           x5-playsinline
           muted
         ></video>
+        <video
+          id="demo-video"
+          class="hidden"
+          src="./demo.mp4"
+          playsinline
+          webkit-playsinline
+          x5-playsinline
+          loop
+          preload="metadata"
+        ></video>
         <canvas id="face-overlay-canvas"></canvas>
 
         <!-- 顶部悬浮轻量化控制栏 -->
@@ -71,13 +81,16 @@
               <span>📷 启用前置摄像头</span>
             </button>
             <div class="secondary-row">
-              <button id="btn-start-demo" class="ghost-cta">🎬 播放 47s 红温名场面演示</button>
+              <button id="btn-start-demo" class="ghost-cta">🎬 播放 47s 红温名场面原片</button>
             </div>
             <p id="env-warning" class="env-warning hidden"></p>
           </div>
         </div>
 
-        <!-- 演示模式浮动切回真机镜头按钮 -->
+        <!-- 演示模式底部控制按钮（原声开关 + 切回真机前置摄像头） -->
+        <button id="btn-demo-sound" class="floating-sound-btn hidden">
+          🔊 原声开启
+        </button>
         <button id="btn-switch-live" class="floating-live-btn hidden">
           📷 切换真机前置摄像头
         </button>

@@ -5,7 +5,7 @@
  * - Web Audio API 可选麦克风声压包络融合
  * - 1:1 复刻原视频动态变色头部追踪圆圈 + 折线箭头胶囊 (带独立 EMA 滞后平滑)
  * - 1:1 复刻 100% 堆叠面积图 (零接缝分层样条绘制 + 色块内动态中文标签 + 右缘实时游标圆点)
- * - 一键合成 720×1280 (9:16) 高清情绪战报长图
+ * - 47s 名场面模式直接加载 B 站真实裁剪原视频 demo.mp4 + 原声音轨与时间轴同步
  */
 (function () {
   'use strict';
@@ -39,6 +39,7 @@
     lastMpTimestamp: 0,
     lastVideoTime: -1,
 
+    demoVideoReady: false,
     mediaStream: null,
     micEnabled: false,
     audioStream: null,
@@ -86,11 +87,13 @@
 
   const dom = {
     video: document.getElementById('camera-video'),
+    demoVideo: document.getElementById('demo-video'),
     faceCanvas: document.getElementById('face-overlay-canvas'),
     chartCanvas: document.getElementById('area-chart-canvas'),
     startOverlay: document.getElementById('start-overlay'),
     btnStartCamera: document.getElementById('btn-start-camera'),
     btnStartDemo: document.getElementById('btn-start-demo'),
+    btnDemoSound: document.getElementById('btn-demo-sound'),
     btnSwitchLive: document.getElementById('btn-switch-live'),
     envWarning: document.getElementById('env-warning'),
     engineBadge: document.getElementById('engine-badge'),
@@ -334,7 +337,7 @@
     if (insecure) {
       dom.envWarning.classList.remove('hidden');
       dom.envWarning.innerHTML =
-        '⚠️ 当前为非加密 <code>http://</code> 局域网地址，手机浏览器会禁止开启前置摄像头。请使用 <code>https://</code> 链接（点击右上角 📱 查看配置说明），或先体验下方 47s 演示。';
+        '⚠️ 当前为非加密 <code>http://</code> 局域网地址，手机浏览器会禁止开启前置摄像头。请使用 <code>https://</code> 链接（点击右上角 📱 查看配置说明），或先体验下方 47s 原片。';
     } else if (isWeChat) {
       dom.envWarning.classList.remove('hidden');
       dom.envWarning.innerHTML =
@@ -352,6 +355,13 @@
 
     try {
       setEngineStatus('loading', '请求前置摄像头权限...');
+      if (dom.demoVideo) {
+        dom.demoVideo.pause();
+        dom.demoVideo.classList.add('hidden');
+      }
+      if (dom.btnDemoSound) dom.btnDemoSound.classList.add('hidden');
+      dom.video.classList.remove('hidden');
+
       if (state.mediaStream) {
         state.mediaStream.getTracks().forEach((t) => t.stop());
       }
@@ -393,7 +403,7 @@
       const isDenied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
       dom.envWarning.innerHTML = isDenied
         ? '⚠️ 摄像头权限被拒绝。请在浏览器地址栏设置中允许摄像头权限，或在系统默认浏览器 (Safari / Chrome) 中打开。'
-        : `⚠️ 无法启动摄像头 (${err.name || '未知错误'})。您也可以先点击下方按钮观看 47s 名场面演示。`;
+        : `⚠️ 无法启动摄像头 (${err.name || '未知错误'})。您也可以先点击下方按钮观看 47s 名场面原片。`;
       setEngineStatus('warn', '等待摄像头授权');
     }
   }
@@ -453,13 +463,50 @@
     return state.audioLevel;
   }
 
-  function startDemoMode() {
+  function updateSoundBtnUI() {
+    if (!dom.btnDemoSound || !dom.demoVideo) return;
+    if (dom.demoVideo.muted) {
+      dom.btnDemoSound.textContent = '🔇 点击开启原声';
+      dom.btnDemoSound.classList.add('muted-warn');
+    } else {
+      dom.btnDemoSound.textContent = '🔊 原声开启';
+      dom.btnDemoSound.classList.remove('muted-warn');
+    }
+  }
+
+  function adjustDemoVideoFraming() {
+    if (!dom.demoVideo || !dom.demoVideo.videoWidth) return;
+    const vw = dom.demoVideo.videoWidth;
+    const vh = dom.demoVideo.videoHeight;
+    if (vh / vw > 1.35) {
+      dom.demoVideo.style.height = '215%';
+      dom.demoVideo.style.objectPosition = 'center top';
+    } else {
+      dom.demoVideo.style.height = '100%';
+      dom.demoVideo.style.objectPosition = 'center center';
+    }
+  }
+
+  function toggleDemoSound() {
+    if (!dom.demoVideo) return;
+    dom.demoVideo.muted = !dom.demoVideo.muted;
+    if (!dom.demoVideo.muted && dom.demoVideo.paused) {
+      dom.demoVideo.play().catch(() => {});
+    }
+    updateSoundBtnUI();
+  }
+
+  async function startDemoMode() {
     if (state.mediaStream) {
       state.mediaStream.getTracks().forEach((t) => t.stop());
       state.mediaStream = null;
       dom.video.srcObject = null;
     }
+    dom.video.classList.add('hidden');
+    dom.demoVideo.classList.remove('hidden');
+
     state.mode = 'demo';
+    state.demoVideoReady = false;
     state.startTimeMs = performance.now();
     state.elapsedSec = 0;
     state.history = [];
@@ -468,7 +515,37 @@
 
     dom.startOverlay.classList.add('hidden');
     dom.btnSwitchLive.classList.remove('hidden');
-    setEngineStatus('demo', '47s 名场面时间轴回放演示中', false);
+    dom.btnDemoSound.classList.remove('hidden');
+
+    try {
+      dom.demoVideo.currentTime = 0;
+    } catch (_) {}
+    dom.demoVideo.muted = false;
+    updateSoundBtnUI();
+    setEngineStatus('loading', '正在加载 B 站 47s 红温原片...', false);
+
+    try {
+      await dom.demoVideo.play();
+      state.demoVideoReady = true;
+      adjustDemoVideoFraming();
+      updateSoundBtnUI();
+      setEngineStatus('demo', '47s B站原片同步回放中', true);
+    } catch (_) {
+      try {
+        dom.demoVideo.muted = true;
+        await dom.demoVideo.play();
+        state.demoVideoReady = true;
+        adjustDemoVideoFraming();
+        updateSoundBtnUI();
+        setEngineStatus('demo', '47s B站原片回放中', true);
+      } catch (err2) {
+        console.warn('[DemoVideo] demo.mp4 load/play fallback:', err2);
+        state.demoVideoReady = false;
+        dom.demoVideo.classList.add('hidden');
+        dom.btnDemoSound.classList.add('hidden');
+        setEngineStatus('warn', '正在缓冲或未找到 demo.mp4，已启用备用示意', false);
+      }
+    }
   }
 
   function calibrateBaselineNow() {
@@ -634,9 +711,15 @@
   function stepSimulationAndSmoothing(dt) {
     if (state.mode === 'idle') return;
 
-    state.elapsedSec = (performance.now() - state.startTimeMs) / 1000;
-
     if (state.mode === 'demo') {
+      if (state.demoVideoReady && dom.demoVideo && !dom.demoVideo.error && dom.demoVideo.readyState >= 2) {
+        if (dom.demoVideo.currentTime >= 47.0) {
+          dom.demoVideo.currentTime = 0;
+        }
+        state.elapsedSec = dom.demoVideo.currentTime;
+      } else {
+        state.elapsedSec = (performance.now() - state.startTimeMs) / 1000;
+      }
       const demo = evaluateDemoTimeline(state.elapsedSec);
       state.targetRatios = demo.ratios;
       state.targetIntensity = demo.intensity;
@@ -647,6 +730,7 @@
         nr: demo.headRadiusNorm
       };
     } else if (state.mode === 'live') {
+      state.elapsedSec = (performance.now() - state.startTimeMs) / 1000;
       processLiveVideoFrame();
     }
 
@@ -831,6 +915,9 @@
     }
 
     if (state.mode === 'demo') {
+      if (state.demoVideoReady && dom.demoVideo && !dom.demoVideo.error && dom.demoVideo.readyState >= 2) {
+        return;
+      }
       drawDemoStageAvatar(ctx, w, h, dt);
     }
 
@@ -1206,6 +1293,22 @@
       }
       ctx.drawImage(dom.video, ox, oy, rw, rh);
       ctx.restore();
+    } else if (state.mode === 'demo' && state.demoVideoReady && dom.demoVideo && dom.demoVideo.videoWidth > 0) {
+      const vw = dom.demoVideo.videoWidth;
+      const vh = dom.demoVideo.videoHeight;
+      const srcH = (vh / vw > 1.35) ? Math.round(vh * 0.465) : vh;
+      const scale = Math.max(W / vw, topH / srcH);
+      const rw = vw * scale;
+      const rh = srcH * scale;
+      const ox = (W - rw) * 0.5;
+      const oy = (topH - rh) * 0.5;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W, topH);
+      ctx.clip();
+      ctx.drawImage(dom.demoVideo, 0, 0, vw, srcH, ox, oy, rw, rh);
+      ctx.restore();
     }
 
     ctx.save();
@@ -1395,6 +1498,18 @@
     dom.btnStartCamera.addEventListener('click', () => startCamera(state.facingMode));
     dom.btnStartDemo.addEventListener('click', () => startDemoMode());
     dom.btnSwitchLive.addEventListener('click', () => startCamera(state.facingMode));
+    if (dom.btnDemoSound) {
+      dom.btnDemoSound.addEventListener('click', toggleDemoSound);
+    }
+    if (dom.demoVideo) {
+      dom.demoVideo.addEventListener('loadedmetadata', adjustDemoVideoFraming);
+      dom.demoVideo.addEventListener('loadeddata', () => {
+        if (state.mode === 'demo') {
+          state.demoVideoReady = true;
+          adjustDemoVideoFraming();
+        }
+      });
+    }
 
     dom.themePills.forEach((btn) => {
       btn.addEventListener('click', () => {
