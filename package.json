@@ -1,0 +1,16 @@
+{
+  "name": "emotion-recognition-hud",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "On-device 60FPS real-time 52D facial micro-expression & voice telemetry HUD (MediaPipe Face Landmarker)",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@mediapipe/tasks-vision": "0.10.18"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

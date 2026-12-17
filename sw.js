@@ -1,11 +1,11 @@
-const CACHE_NAME = 'emotion-hud-v6';
+const CACHE_NAME = 'emotion-hud-v7';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=6',
-  './themes.js?v=6',
-  './qrcode.js?v=6',
-  './app.js?v=6',
+  './styles.css?v=7',
+  './themes.js?v=7',
+  './qrcode.js?v=7',
+  './app.js?v=7',
   './manifest.json',
   './icon.svg'
 ];

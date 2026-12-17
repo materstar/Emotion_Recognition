@@ -24,15 +24,17 @@
 
   const { THEMES, evaluateEmotions, stepNoFaceInertia, ratiosToExactPercentages } = window.EmotionThemes;
 
+  // ================= 全局运行状态 =================
   const state = {
     themeId: 'meme',
-    mode: 'idle',
+    mode: 'idle', // 'idle' | 'live' | 'video'
     facingMode: 'user',
     videoLabel: '回马喷原片',
     customVideoUrl: null,
     startTimeMs: 0,
     elapsedSec: 0,
 
+    // MediaPipe Face Landmarker 状态
     faceLandmarker: null,
     mpLoading: false,
     mpReady: false,
@@ -43,6 +45,7 @@
     lastInferenceMs: 0,
     faceLostSec: 1,
 
+    // 摄像头、视频与持续声压分析流
     videoReady: false,
     mediaStream: null,
     micEnabled: false,
@@ -56,6 +59,7 @@
     audioNoiseFloor: 0.035,
     audioLoudBurst: 0,
 
+    // 面部追踪与平滑状态
     faceDetected: false,
     faceAlpha: 0,
     targetHead: { nx: 0.5, ny: 0.45, nr: 0.23 },
@@ -65,12 +69,14 @@
     headMotion: 0,
     eyeClosedSec: 0,
 
+    // 52 维 Blendshapes 与个人基线校准
     latestBlendMap: {},
     smoothBlendMap: {},
     baselineMap: null,
     autoCalibFrames: 0,
     autoCalibAccum: {},
 
+    // 情绪数值平滑状态 (柔和网格 EMA vs 悬浮气泡独立滞后 EMA)
     targetRatios: [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
     smoothRatios: [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
     pillRatios:   [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
@@ -85,12 +91,14 @@
 
     circleRGB: [68, 206, 155],
 
+    // 100% 堆叠面积图历史采样队列
     history: [],
     lastSampleSec: -1,
 
     deferredInstallPrompt: null
   };
 
+  // ================= DOM 引用 =================
   const dom = {
     hudShell: document.getElementById('hud-shell'),
     video: document.getElementById('camera-video'),
@@ -136,6 +144,7 @@
   const chartCtx = dom.chartCanvas.getContext('2d');
   let gridCells = [];
 
+  // ================= 工具函数 =================
   function hexToRgb(hex) {
     const clean = hex.replace('#', '');
     const num = parseInt(clean, 16);
@@ -188,6 +197,7 @@
     dom.demoVideo.style.objectPosition = 'center center';
   }
 
+  // ================= 构建 2×5 十维网格 =================
   function buildEmotionGrid() {
     const theme = THEMES[state.themeId];
     dom.emotionGrid.innerHTML = '';
@@ -264,6 +274,7 @@
     }
   }
 
+  // ================= 原生并行流式加载 MediaPipe Face Landmarker（无串行阻塞、秒开） =================
   function updateMpStatus(text) {
     state.mpStatusText = text;
     refreshActiveEngineBadge();
@@ -280,6 +291,7 @@
       const t0 = performance.now();
       updateMpStatus('正在加载端侧 52 维微表情模型...');
 
+      // 无条件优先使用同源 ./vendor/，交给浏览器原生 WebAssembly.instantiateStreaming 并行流式编译！
       const bundleSources = [];
       if (location.protocol === 'https:' || location.protocol === 'http:') {
         bundleSources.push({
@@ -417,6 +429,7 @@
     state.smoothIntensity = 0.16;
   }
 
+  // ================= Web Audio 持续大声压检测（仅响亮呐喊才加成，普通讲话零误触发） =================
   async function connectVideoAnalyserIfRunning() {
     if (!dom.demoVideo) return;
     try {
@@ -507,6 +520,7 @@
     }
     const rms = Math.sqrt(sumSq / timeBuf.length);
 
+    // 跟踪正常环境与正常讲话基准，只有持续高声喊叫才推高 loudBurst
     if (rms < 0.13) {
       state.audioNoiseFloor = state.audioNoiseFloor * 0.992 + Math.max(0.02, rms) * 0.008;
     }
@@ -519,14 +533,21 @@
     return state.audioLoudBurst;
   }
 
+  // ================= 摄像头与任意视频源切换 =================
   function checkEnvironmentTips() {
-    const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+    const ua = navigator.userAgent || '';
+    const isWeChat = /MicroMessenger/i.test(ua);
+    const isQQ = /\bQQ\//i.test(ua) || (/MQQBrowser/i.test(ua) && !isWeChat);
     const insecure = !window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
 
     if (insecure) {
       dom.envWarning.classList.remove('hidden');
       dom.envWarning.innerHTML =
         '⚠️ 当前为非加密 <code>http://</code> 局域网地址，手机浏览器会禁止开启摄像头。请访问 <code>https://</code> 链接，或直接分析下方原片/本地视频。';
+    } else if (isQQ) {
+      dom.envWarning.classList.remove('hidden');
+      dom.envWarning.innerHTML =
+        '💡 检测到手机 QQ 内置浏览器：QQ 内核常限制摄像头权限与 WebGL 加速。若加载卡住或无法启用前置，请点右上角 <code>···</code> 选择「在系统默认浏览器 / Safari 中打开」。';
     } else if (isWeChat) {
       dom.envWarning.classList.remove('hidden');
       dom.envWarning.innerHTML =
@@ -693,6 +714,7 @@
     setTimeout(() => refreshActiveEngineBadge(), 1800);
   }
 
+  // ================= 统一原生 MediaPipe 52 维实时推理（摄像头与任意视频共用） =================
   function processActiveVideoFrame(video) {
     if (!state.mpReady || !state.faceLandmarker) return;
     if (!video || video.readyState < 2 || video.videoWidth === 0) return;
@@ -745,6 +767,7 @@
       state.faceLostSec = 0;
       state.faceDetected = true;
 
+      // 解析 52 维 Blendshapes 并进行输入层轻度平滑 (tau ~0.20s)，滤除眨眼与单帧噪点
       const blendMap = {};
       if (result.faceBlendshapes && result.faceBlendshapes.length > 0) {
         const cats = result.faceBlendshapes[0].categories;
@@ -759,6 +782,7 @@
       }
       state.latestBlendMap = blendMap;
 
+      // 持续闭眼检测（必须持续闭眼 > 0.55s 才计为疲惫/痛苦紧闭，过滤 150ms 正常眨眼）
       const blinkRaw = ((blendMap.eyeBlinkLeft || 0) + (blendMap.eyeBlinkRight || 0)) * 0.5;
       const blinkBase = state.baselineMap
         ? ((state.baselineMap.eyeBlinkLeft || 0) + (state.baselineMap.eyeBlinkRight || 0)) * 0.5
@@ -772,6 +796,7 @@
         ? Math.min(1, (state.eyeClosedSec - 0.55) / 0.8)
         : 0;
 
+      // 入场前 20 帧若表情平稳，自动记录个人自然基线（消除低头俯拍与戴眼镜自然偏移）
       if (!state.baselineMap && state.autoCalibFrames < 20) {
         const roughSmile = ((blendMap.mouthSmileLeft || 0) + (blendMap.mouthSmileRight || 0)) * 0.5;
         const roughBrow = ((blendMap.browDownLeft || 0) + (blendMap.browDownRight || 0)) * 0.5;
@@ -807,6 +832,7 @@
     }
   }
 
+  // ================= 60FPS 状态平滑与历史队列采样 =================
   function stepInferenceAndSmoothing(dt) {
     if (state.mode === 'idle') return;
 
@@ -822,6 +848,7 @@
       processActiveVideoFrame(dom.video);
     }
 
+    // 人类真实情绪节律平滑（网格 tau ~0.28s，气泡 tau ~0.48s，跟手且无锯齿尖峰）
     const gridAlpha = 1 - Math.exp(-dt * 3.6);
     const pillAlpha = 1 - Math.exp(-dt * 2.1);
 
@@ -896,6 +923,7 @@
     }
   }
 
+  // ================= 绘制上半屏：动态变色人脸圆圈 + 折线箭头胶囊 =================
   function syncCanvasDPR(canvas) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     const w = canvas.clientWidth;
@@ -1034,6 +1062,7 @@
     ctx.restore();
   }
 
+  // ================= 绘制下半屏：100% 堆叠面积图 =================
   function renderStackedAreaChart(targetCtx, w, h, scaleFactor = 1) {
     const ctx = targetCtx;
     ctx.clearRect(0, 0, w, h);
@@ -1249,6 +1278,7 @@
     }
   }
 
+  // ================= 生成 720×1280 (9:16) 战报长图 =================
   async function captureBattleReport() {
     if (state.mode === 'idle') {
       await startVideoAnalysis('./demo.mp4', '回马喷原片');
@@ -1392,6 +1422,7 @@
     dom.snapModal.classList.remove('hidden');
   }
 
+  // ================= 现场扫码弹窗 & PWA 注册 =================
   function updateQrSvg(urlText) {
     const cleanUrl = (urlText || '').trim() || location.href;
     dom.qrSvgBox.innerHTML = window.LocalQRCode.toSVG(cleanUrl);
@@ -1432,6 +1463,7 @@
     });
   }
 
+  // ================= 主渲染循环 (60FPS) =================
   let lastFrameMs = performance.now();
   let uiDomTick = 0;
 
@@ -1466,6 +1498,7 @@
     requestAnimationFrame(mainLoop);
   }
 
+  // ================= 事件绑定与初始化 =================
   function bindEvents() {
     dom.btnStartCamera.addEventListener('click', () => startCamera(state.facingMode));
     dom.btnStartDemo.addEventListener('click', () => startVideoAnalysis('./demo.mp4', '回马喷原片'));
