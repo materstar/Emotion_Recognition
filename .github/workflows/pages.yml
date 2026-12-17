@@ -24,7 +24,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Bundle static site and MediaPipe model assets
+      - name: Install yt-dlp fallback
+        run: python3 -m pip install -q --upgrade yt-dlp
+
+      - name: Bundle static site, MediaPipe model, and 47s Bilibili original video
         run: |
           mkdir -p _site/vendor/wasm
           cp index.html styles.css themes.js qrcode.js app.js manifest.json sw.js icon.svg _site/
@@ -35,6 +38,12 @@ jobs:
           curl -fsSL "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm/vision_wasm_nosimd_internal.js" -o _site/vendor/wasm/vision_wasm_nosimd_internal.js
           curl -fsSL "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm/vision_wasm_nosimd_internal.wasm" -o _site/vendor/wasm/vision_wasm_nosimd_internal.wasm
           curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" -o _site/vendor/face_landmarker.task
+          if [ -f demo.mp4 ]; then
+            cp demo.mp4 _site/demo.mp4
+          else
+            python3 download_demo_video.py -o _site/demo.mp4
+          fi
+          ls -lh _site/demo.mp4
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
