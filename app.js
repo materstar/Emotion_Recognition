@@ -1,11 +1,10 @@
 /**
  * app.js
- * 端侧 60FPS 实时微表情与声纹情绪遥测控制器（真机摄像头 + 任意视频统一原生推理）
- * - MediaPipe Face Landmarker 多镜像流式加载 (同源 ./vendor 无条件优先 + 分块超时重置 + 实时百分比进度 + 即时追踪先行兜底)
- * - Web Audio API 实时音频波形 & 高频声带紧绷度 (950Hz~3600Hz) 多模态声纹融合（支持真机麦克风与任意视频原声）
- * - 动态变色头部追踪圆圈 + 折线箭头胶囊 (带独立 EMA 滞后平滑，自动适配 cover/contain 任意长宽比视频)
- * - 100% 堆叠面积图 (零接缝分层样条绘制 + 色块内动态中文标签 + 右缘实时游标圆点)
- * - 一键导入/拖拽任意本地视频实时分析 + 一键合成 720×1280 (9:16) 高清情绪战报长图
+ * 端侧 60FPS 实时微表情与持续声压情绪遥测控制器（MediaPipe Face Landmarker 原生并行流式加载版）
+ * - 恢复 MediaPipe 原生流式并行加载（无条件优先同源 ./vendor，移除串行 fetch / Blob URL / 1.5s 短探测）
+ * - 彻底移除失真像素帧差兜底，只输出真实 52 维面部微表情识别结果
+ * - 符合人类真实情绪节律的柔和 EMA 平滑与持续声压过滤，消除说话/眨眼/戴眼镜锯齿误判
+ * - 统一支持前置/后置摄像头、内置干净原片 BV17MCBBCEun 与导入/拖拽任意本地视频
  */
 (function () {
   'use strict';
@@ -27,7 +26,7 @@
 
   const state = {
     themeId: 'meme',
-    mode: 'idle', // 'idle' | 'live' | 'video'
+    mode: 'idle',
     facingMode: 'user',
     videoLabel: '回马喷原片',
     customVideoUrl: null,
@@ -38,8 +37,7 @@
     mpLoading: false,
     mpReady: false,
     mpDelegate: '',
-    mpStatusText: '正在准备端侧模型...',
-    useOpticalFallback: false,
+    mpStatusText: '正在加载端侧 52 维微表情模型...',
     lastMpTimestamp: 0,
     lastVideoTime: -1,
     lastInferenceMs: 0,
@@ -52,14 +50,11 @@
     audioCtx: null,
     analyser: null,
     micTimeData: null,
-    micFreqData: null,
     videoMediaSource: null,
     videoAnalyser: null,
     videoTimeData: null,
-    videoFreqData: null,
-    audioRollingPeak: 0.16,
-    audioLevel: 0,
-    audioStrain: 0,
+    audioNoiseFloor: 0.035,
+    audioLoudBurst: 0,
 
     faceDetected: false,
     faceAlpha: 0,
@@ -68,18 +63,18 @@
     prevHeadNx: 0.5,
     prevHeadNy: 0.45,
     headMotion: 0,
-    prevJawOpen: 0,
-    jawSpeed: 0,
+    eyeClosedSec: 0,
 
     latestBlendMap: {},
+    smoothBlendMap: {},
     baselineMap: null,
     autoCalibFrames: 0,
     autoCalibAccum: {},
 
-    targetRatios: [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
-    smoothRatios: [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
-    pillRatios:   [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
-    gridPercentages: [72, 14, 0, 2, 0, 0, 0, 4, 8, 0],
+    targetRatios: [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
+    smoothRatios: [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
+    pillRatios:   [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0],
+    gridPercentages: [76, 12, 0, 2, 0, 0, 0, 3, 7, 0],
     dominantIdx: 0,
     pillDominantIdx: 0,
 
@@ -92,10 +87,6 @@
 
     history: [],
     lastSampleSec: -1,
-
-    fallbackCanvas: null,
-    fallbackCtx: null,
-    prevLumaFrame: null,
 
     deferredInstallPrompt: null
   };
@@ -273,76 +264,7 @@
     }
   }
 
-  function withTimeout(promise, ms, label) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${label || '操作'}超时 (${ms}ms)`)), ms);
-      promise.then(
-        (val) => { clearTimeout(timer); resolve(val); },
-        (err) => { clearTimeout(timer); reject(err); }
-      );
-    });
-  }
-
-  async function fetchBytesWithProgress(url, expectedBytes, stallMs, onPct) {
-    const ctrl = new AbortController();
-    let stallTimer = null;
-    const armStall = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => ctrl.abort(), stallMs);
-    };
-    armStall();
-
-    try {
-      const res = await fetch(url, { signal: ctrl.signal });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const total = Number(res.headers.get('Content-Length')) || expectedBytes || 0;
-      if (!res.body || !res.body.getReader) {
-        const buf = await res.arrayBuffer();
-        clearTimeout(stallTimer);
-        if (onPct) onPct(1);
-        return new Uint8Array(buf);
-      }
-
-      const reader = res.body.getReader();
-      const chunks = [];
-      let received = 0;
-      let lastReportMs = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        armStall();
-        chunks.push(value);
-        received += value.byteLength;
-        const now = performance.now();
-        if (onPct && now - lastReportMs > 90) {
-          lastReportMs = now;
-          const denom = Math.max(total, received, expectedBytes || 1);
-          onPct(Math.min(0.99, received / denom));
-        }
-      }
-      clearTimeout(stallTimer);
-
-      const out = new Uint8Array(received);
-      let offset = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        out.set(chunks[i], offset);
-        offset += chunks[i].byteLength;
-      }
-      if (out.byteLength < 50000) {
-        throw new Error('文件体积异常');
-      }
-      if (onPct) onPct(1);
-      return out;
-    } catch (err) {
-      if (stallTimer) clearTimeout(stallTimer);
-      throw err;
-    }
-  }
-
-  function updateMpProgress(text) {
+  function updateMpStatus(text) {
     state.mpStatusText = text;
     refreshActiveEngineBadge();
   }
@@ -355,159 +277,94 @@
 
     state.mpLoading = true;
     mpInitPromise = (async () => {
-      updateMpProgress('正在连接端侧视觉引擎...');
+      const t0 = performance.now();
+      updateMpStatus('正在加载端侧 52 维微表情模型...');
 
       const bundleSources = [];
       if (location.protocol === 'https:' || location.protocol === 'http:') {
         bundleSources.push({
           mjs: new URL('./vendor/vision_bundle.mjs', location.href).href,
           wasm: new URL('./vendor/wasm', location.href).href,
-          tag: '同源引擎',
-          timeoutMs: 20000,
-          stallMs: 14000
+          tag: '同源引擎'
         });
       }
       bundleSources.push(
         {
-          mjs: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-          wasm: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'Unpkg',
-          timeoutMs: 8000,
-          stallMs: 7000
-        },
-        {
           mjs: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
           wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'jsDelivr',
-          timeoutMs: 8000,
-          stallMs: 7000
+          tag: 'jsDelivr'
+        },
+        {
+          mjs: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+          wasm: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/wasm',
+          tag: 'Unpkg'
         },
         {
           mjs: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
           wasm: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-          tag: 'Fastly',
-          timeoutMs: 7000,
-          stallMs: 6500
+          tag: 'Fastly'
         }
       );
 
-      const modelSources = [];
+      const modelUrls = [];
       if (location.protocol === 'https:' || location.protocol === 'http:') {
-        modelSources.push({
-          url: new URL('./vendor/face_landmarker.task', location.href).href,
-          tag: '同源模型',
-          stallMs: 14000
-        });
+        modelUrls.push(new URL('./vendor/face_landmarker.task', location.href).href);
       }
-      modelSources.push(
-        {
-          url: 'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
-          tag: '国内镜像1',
-          stallMs: 8500
-        },
-        {
-          url: 'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
-          tag: '国内镜像2',
-          stallMs: 8500
-        },
-        {
-          url: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-          tag: 'Google源',
-          stallMs: 6000
-        }
+      modelUrls.push(
+        'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
+        'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
+        'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
       );
 
       let visionModule = null;
       let fileset = null;
-      let wasmBlobUrl = null;
 
       for (const src of bundleSources) {
         try {
-          updateMpProgress(`正在加载视觉运行时 (${src.tag})...`);
-          visionModule = await withTimeout(import(src.mjs), src.timeoutMs, `${src.tag} mjs`);
-          fileset = await withTimeout(
-            visionModule.FilesetResolver.forVisionTasks(src.wasm),
-            src.timeoutMs,
-            `${src.tag} resolver`
-          );
-          if (fileset && fileset.wasmBinaryPath) {
-            const wasmBytes = await fetchBytesWithProgress(
-              fileset.wasmBinaryPath,
-              9600000,
-              src.stallMs,
-              (r) => updateMpProgress(`正在加载 52 维视觉核心 ${Math.max(1, Math.round(r * 68))}%...`)
-            );
-            wasmBlobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
-          }
+          updateMpStatus(`正在加载视觉引擎 (${src.tag})...`);
+          visionModule = await import(src.mjs);
+          fileset = await visionModule.FilesetResolver.forVisionTasks(src.wasm);
           break;
         } catch (err) {
-          console.warn('[MediaPipe] Bundle/WASM mirror failed:', src.tag, err);
-          visionModule = null;
-          fileset = null;
+          console.warn('[MediaPipe] Bundle mirror failed:', src.tag, err);
         }
       }
 
-      let modelBytes = null;
       if (visionModule && fileset) {
-        for (const mSrc of modelSources) {
-          try {
-            modelBytes = await fetchBytesWithProgress(
-              mSrc.url,
-              3760000,
-              mSrc.stallMs,
-              (r) => updateMpProgress(`正在加载 52 维微表情模型 ${68 + Math.round(r * 30)}%...`)
-            );
-            break;
-          } catch (err) {
-            console.warn('[MediaPipe] Model mirror failed:', mSrc.tag, err);
-          }
-        }
-      }
-
-      if (visionModule && fileset && modelBytes) {
-        const localFileset = wasmBlobUrl
-          ? Object.assign({}, fileset, { wasmBinaryPath: wasmBlobUrl })
-          : fileset;
-
-        for (const fsCandidate of (wasmBlobUrl ? [localFileset, fileset] : [fileset])) {
+        for (const modelPath of modelUrls) {
           for (const delegate of ['GPU', 'CPU']) {
             try {
-              updateMpProgress(`正在编译端侧神经网格 (${delegate})...`);
-              state.faceLandmarker = await withTimeout(
-                visionModule.FaceLandmarker.createFromOptions(fsCandidate, {
-                  baseOptions: {
-                    modelAssetBuffer: new Uint8Array(modelBytes),
-                    delegate
-                  },
-                  runningMode: 'VIDEO',
-                  numFaces: 1,
-                  minFaceDetectionConfidence: 0.32,
-                  minFacePresenceConfidence: 0.32,
-                  minTrackingConfidence: 0.30,
-                  outputFaceBlendshapes: true,
-                  outputFacialTransformationMatrixes: false
-                }),
-                delegate === 'GPU' ? 7000 : 10000,
-                `FaceLandmarker ${delegate}`
-              );
+              updateMpStatus(`正在初始化面部 52 维网格 (${delegate})...`);
+              state.faceLandmarker = await visionModule.FaceLandmarker.createFromOptions(fileset, {
+                baseOptions: {
+                  modelAssetPath: modelPath,
+                  delegate
+                },
+                runningMode: 'VIDEO',
+                numFaces: 1,
+                minFaceDetectionConfidence: 0.35,
+                minFacePresenceConfidence: 0.35,
+                minTrackingConfidence: 0.35,
+                outputFaceBlendshapes: true,
+                outputFacialTransformationMatrixes: false
+              });
               state.mpReady = true;
               state.mpDelegate = delegate;
               state.mpLoading = false;
-              state.useOpticalFallback = false;
+              const sec = ((performance.now() - t0) / 1000).toFixed(1);
+              state.mpStatusText = `端侧 52 维微表情引擎已就绪 (${delegate} · ${sec}s)`;
               refreshActiveEngineBadge();
               return true;
             } catch (err) {
-              console.warn('[MediaPipe] Compile attempt failed:', delegate, err);
+              console.warn('[MediaPipe] Model/delegate attempt failed:', modelPath, delegate, err);
             }
           }
         }
       }
 
       state.mpLoading = false;
-      state.useOpticalFallback = true;
       mpInitPromise = null;
-      state.mpStatusText = '轻量即时视觉引擎运行中';
-      refreshActiveEngineBadge();
+      updateMpStatus('端侧模型加载失败，请刷新页面重试');
       return false;
     })();
 
@@ -522,18 +379,15 @@
       } else if (state.mode === 'video') {
         setEngineStatus('', `端侧实时推理中 · ${state.videoLabel}`, true);
       } else {
-        setEngineStatus('', `端侧 52 维微表情引擎已就绪${tag}`, false);
+        setEngineStatus('', state.mpStatusText, false);
       }
       return;
     }
-
     if (state.mpLoading) {
-      const suffix = state.mode !== 'idle' ? ' · 即时追踪已开启' : '';
-      setEngineStatus('loading', `${state.mpStatusText}${suffix}`, false);
+      setEngineStatus('loading', state.mpStatusText, false);
       return;
     }
-
-    setEngineStatus('warn', state.mpStatusText || '轻量即时视觉引擎运行中', false);
+    setEngineStatus('warn', state.mpStatusText, false);
   }
 
   function resetTelemetrySession() {
@@ -545,15 +399,22 @@
     state.lastSampleSec = -1;
     state.smoothHead.inited = false;
     state.faceDetected = false;
+    state.faceLostSec = 1;
+    state.headMotion = 0;
+    state.eyeClosedSec = 0;
+    state.latestBlendMap = {};
+    state.smoothBlendMap = {};
     state.baselineMap = null;
     state.autoCalibFrames = 0;
     state.autoCalibAccum = {};
-    state.prevJawOpen = 0;
-    state.jawSpeed = 0;
-    state.audioRollingPeak = 0.16;
-    state.audioLevel = 0;
-    state.audioStrain = 0;
+    state.audioNoiseFloor = 0.035;
+    state.audioLoudBurst = 0;
     state.peakIntensity = 0.16;
+    state.targetRatios = [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0];
+    state.smoothRatios = [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0];
+    state.pillRatios   = [0.76, 0.12, 0, 0.02, 0, 0, 0, 0.03, 0.07, 0];
+    state.targetIntensity = 0.16;
+    state.smoothIntensity = 0.16;
   }
 
   async function connectVideoAnalyserIfRunning() {
@@ -572,12 +433,11 @@
         state.videoMediaSource = state.audioCtx.createMediaElementSource(dom.demoVideo);
         const analyser = state.audioCtx.createAnalyser();
         analyser.fftSize = 512;
-        analyser.smoothingTimeConstant = 0.58;
+        analyser.smoothingTimeConstant = 0.72;
         state.videoMediaSource.connect(analyser);
         analyser.connect(state.audioCtx.destination);
         state.videoAnalyser = analyser;
         state.videoTimeData = new Uint8Array(analyser.fftSize);
-        state.videoFreqData = new Uint8Array(analyser.frequencyBinCount);
       }
     } catch (err) {
       console.warn('[VideoAudio] Analyser hook skipped:', err);
@@ -587,8 +447,7 @@
   async function toggleMicrophone() {
     if (state.micEnabled) {
       state.micEnabled = false;
-      state.audioLevel = 0;
-      state.audioStrain = 0;
+      state.audioLoudBurst = 0;
       dom.btnMic.classList.remove('active-mic');
       if (state.audioStream) {
         state.audioStream.getTracks().forEach((t) => t.stop());
@@ -610,39 +469,34 @@
       const source = state.audioCtx.createMediaStreamSource(aStream);
       const analyser = state.audioCtx.createAnalyser();
       analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.6;
+      analyser.smoothingTimeConstant = 0.72;
       source.connect(analyser);
 
       state.analyser = analyser;
       state.micTimeData = new Uint8Array(analyser.fftSize);
-      state.micFreqData = new Uint8Array(analyser.frequencyBinCount);
       state.micEnabled = true;
       dom.btnMic.classList.add('active-mic');
     } catch (err) {
       console.warn('[Mic] Audio permission declined:', err);
-      alert('未能开启麦克风（可能未授权或非 HTTPS 环境），将继续使用视觉微表情分析。');
+      alert('未能开启麦克风（可能未授权或非 HTTPS 环境），将继续使用纯视觉微表情分析。');
     }
   }
 
-  function sampleActiveAudio() {
+  function sampleLoudVoice(dt) {
     let analyser = null;
     let timeBuf = null;
-    let freqBuf = null;
 
     if (state.mode === 'live' && state.micEnabled && state.analyser) {
       analyser = state.analyser;
       timeBuf = state.micTimeData;
-      freqBuf = state.micFreqData;
     } else if (state.mode === 'video' && state.videoAnalyser && dom.demoVideo && !dom.demoVideo.muted && !dom.demoVideo.paused) {
       analyser = state.videoAnalyser;
       timeBuf = state.videoTimeData;
-      freqBuf = state.videoFreqData;
     }
 
-    if (!analyser || !timeBuf || !freqBuf) {
-      state.audioLevel *= 0.84;
-      state.audioStrain *= 0.84;
-      return { level: state.audioLevel, strain: state.audioStrain };
+    if (!analyser || !timeBuf) {
+      state.audioLoudBurst *= Math.exp(-dt * 4);
+      return state.audioLoudBurst;
     }
 
     analyser.getByteTimeDomainData(timeBuf);
@@ -653,40 +507,16 @@
     }
     const rms = Math.sqrt(sumSq / timeBuf.length);
 
-    state.audioRollingPeak = Math.max(0.10, Math.max(rms, state.audioRollingPeak * 0.9992));
-    const refPeak = Math.max(0.15, state.audioRollingPeak * 0.88);
-    const instLevel = Math.max(0, Math.min(1, (rms - 0.014) / refPeak));
-
-    analyser.getByteFrequencyData(freqBuf);
-    const sr = (state.audioCtx && state.audioCtx.sampleRate) || 48000;
-    const binHz = sr / analyser.fftSize;
-    const lowStart = Math.max(1, Math.round(140 / binHz));
-    const lowEnd = Math.max(lowStart + 1, Math.round(700 / binHz));
-    const hiStart = Math.max(lowEnd + 1, Math.round(950 / binHz));
-    const hiEnd = Math.min(freqBuf.length - 1, Math.round(3600 / binHz));
-
-    let lowSum = 0, lowCnt = 0;
-    for (let b = lowStart; b <= lowEnd; b++) {
-      lowSum += freqBuf[b];
-      lowCnt++;
+    if (rms < 0.13) {
+      state.audioNoiseFloor = state.audioNoiseFloor * 0.992 + Math.max(0.02, rms) * 0.008;
     }
-    let hiSum = 0, hiCnt = 0;
-    for (let b = hiStart; b <= hiEnd; b++) {
-      hiSum += freqBuf[b];
-      hiCnt++;
-    }
+    const shoutThreshold = Math.max(0.145, state.audioNoiseFloor * 2.15);
+    const instShout = rms > shoutThreshold
+      ? Math.max(0, Math.min(1, (rms - shoutThreshold) / 0.14))
+      : 0;
 
-    const lowAvg = lowCnt > 0 ? lowSum / lowCnt : 1;
-    const hiAvg = hiCnt > 0 ? hiSum / hiCnt : 0;
-    let instStrain = 0;
-    if (rms > 0.018 && hiAvg > 18) {
-      const ratio = hiAvg / Math.max(20, lowAvg * 0.82);
-      instStrain = Math.max(0, Math.min(1, (ratio - 0.46) / 0.72)) * Math.min(1, instLevel * 1.35);
-    }
-
-    state.audioLevel = state.audioLevel * 0.68 + instLevel * 0.32;
-    state.audioStrain = state.audioStrain * 0.68 + instStrain * 0.32;
-    return { level: state.audioLevel, strain: state.audioStrain };
+    state.audioLoudBurst += (instShout - state.audioLoudBurst) * (1 - Math.exp(-dt * 2.8));
+    return state.audioLoudBurst;
   }
 
   function checkEnvironmentTips() {
@@ -811,7 +641,7 @@
     }
 
     initFaceLandmarker();
-    setEngineStatus('loading', `正在加载视频并启动实时推理 · ${state.videoLabel}`, false);
+    refreshActiveEngineBadge();
 
     dom.demoVideo.muted = false;
     await connectVideoAnalyserIfRunning();
@@ -859,11 +689,12 @@
   function calibrateBaselineNow() {
     if (Object.keys(state.latestBlendMap).length === 0) return;
     state.baselineMap = Object.assign({}, state.latestBlendMap);
-    setEngineStatus('', '🎯 已按当前表情完成基线校准！', false);
+    setEngineStatus('', '🎯 已按当前放松表情完成个人基线校准！', false);
     setTimeout(() => refreshActiveEngineBadge(), 1800);
   }
 
   function processActiveVideoFrame(video) {
+    if (!state.mpReady || !state.faceLandmarker) return;
     if (!video || video.readyState < 2 || video.videoWidth === 0) return;
     if (video.currentTime === state.lastVideoTime && !video.paused) return;
     state.lastVideoTime = video.currentTime;
@@ -872,174 +703,105 @@
     const frameDt = Math.min(0.15, Math.max(0.008, (nowPerf - (state.lastInferenceMs || nowPerf)) / 1000));
     state.lastInferenceMs = nowPerf;
 
-    const audio = sampleActiveAudio();
+    let nowMs = Math.round(nowPerf);
+    if (nowMs <= state.lastMpTimestamp) nowMs = state.lastMpTimestamp + 1;
+    state.lastMpTimestamp = nowMs;
 
-    if (state.mpReady && state.faceLandmarker) {
-      let nowMs = Math.round(nowPerf);
-      if (nowMs <= state.lastMpTimestamp) nowMs = state.lastMpTimestamp + 1;
-      state.lastMpTimestamp = nowMs;
-
-      let result = null;
-      try {
-        result = state.faceLandmarker.detectForVideo(video, nowMs);
-      } catch (err) {
-        console.warn('[MediaPipe] detectForVideo transient error:', err);
-        return;
-      }
-
-      if (result && result.faceLandmarks && result.faceLandmarks.length > 0) {
-        const lm = result.faceLandmarks[0];
-        let minX = 1, maxX = 0, minY = 1, maxY = 0;
-        for (let i = 0; i < lm.length; i++) {
-          const p = lm[i];
-          if (p.x < minX) minX = p.x;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.y > maxY) maxY = p.y;
-        }
-        const fw = maxX - minX;
-        const fh = maxY - minY;
-        const nx = (minX + maxX) * 0.5;
-        const ny = (minY + maxY) * 0.5 - fh * 0.06;
-        const nr = Math.max(fw, fh) * 0.62;
-
-        if (state.faceDetected) {
-          const dx = nx - state.prevHeadNx;
-          const dy = ny - state.prevHeadNy;
-          const instMotion = Math.min(1, (Math.hypot(dx, dy) / Math.max(0.016, frameDt)) * 0.55);
-          state.headMotion = state.headMotion * 0.75 + instMotion * 0.25;
-        }
-        state.prevHeadNx = nx;
-        state.prevHeadNy = ny;
-        state.targetHead = { nx, ny, nr };
-        state.faceLostSec = 0;
-        state.faceDetected = true;
-
-        const blendMap = {};
-        if (result.faceBlendshapes && result.faceBlendshapes.length > 0) {
-          const cats = result.faceBlendshapes[0].categories;
-          for (let i = 0; i < cats.length; i++) {
-            blendMap[cats[i].categoryName] = cats[i].score;
-          }
-        }
-        state.latestBlendMap = blendMap;
-
-        const curJaw = blendMap.jawOpen || 0;
-        const instJawSpeed = Math.min(1, (Math.abs(curJaw - state.prevJawOpen) / Math.max(0.016, frameDt)) * 0.28);
-        state.prevJawOpen = curJaw;
-        state.jawSpeed = state.jawSpeed * 0.72 + instJawSpeed * 0.28;
-
-        if (!state.baselineMap && state.autoCalibFrames < 20) {
-          const roughSmile = Math.max(blendMap.mouthSmileLeft || 0, blendMap.mouthSmileRight || 0);
-          const roughBrow = Math.max(blendMap.browDownLeft || 0, blendMap.browDownRight || 0);
-          if (roughSmile < 0.20 && curJaw < 0.14 && roughBrow < 0.14) {
-            state.autoCalibFrames++;
-            for (const k in blendMap) {
-              state.autoCalibAccum[k] = (state.autoCalibAccum[k] || 0) + blendMap[k] / 20;
-            }
-            if (state.autoCalibFrames === 20) {
-              state.baselineMap = Object.assign({}, state.autoCalibAccum);
-            }
-          }
-        }
-
-        const evaluated = evaluateEmotions(
-          state.themeId,
-          blendMap,
-          state.baselineMap,
-          audio.level,
-          state.headMotion,
-          { voiceStrain: audio.strain, jawSpeed: state.jawSpeed }
-        );
-        state.targetRatios = evaluated.ratios;
-        state.targetIntensity = evaluated.intensity;
-      } else {
-        state.faceLostSec = (state.faceLostSec || 0) + frameDt;
-        if (state.faceLostSec >= 0.42) {
-          state.faceDetected = false;
-        }
-        state.jawSpeed *= 0.8;
-        const decayed = stepNoFaceInertia(
-          state.targetRatios,
-          state.targetIntensity,
-          audio.level,
-          audio.strain,
-          frameDt
-        );
-        state.targetRatios = decayed.ratios;
-        state.targetIntensity = decayed.intensity;
-      }
+    let result = null;
+    try {
+      result = state.faceLandmarker.detectForVideo(video, nowMs);
+    } catch (err) {
+      console.warn('[MediaPipe] detectForVideo transient error:', err);
       return;
     }
 
-    runOpticalFallback(video, audio, frameDt);
-  }
+    const shout = state.audioLoudBurst;
 
-  function runOpticalFallback(video, audio, frameDt) {
-    const W = 48, H = 48;
-    if (!state.fallbackCanvas) {
-      state.fallbackCanvas = document.createElement('canvas');
-      state.fallbackCanvas.width = W;
-      state.fallbackCanvas.height = H;
-      state.fallbackCtx = state.fallbackCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    const ctx = state.fallbackCtx;
-    ctx.drawImage(video, 0, 0, W, H);
-    const img = ctx.getImageData(0, 0, W, H).data;
-    const luma = new Float32Array(W * H);
+    if (result && result.faceLandmarks && result.faceLandmarks.length > 0) {
+      const lm = result.faceLandmarks[0];
+      let minX = 1, maxX = 0, minY = 1, maxY = 0;
+      for (let i = 0; i < lm.length; i++) {
+        const p = lm[i];
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const fw = maxX - minX;
+      const fh = maxY - minY;
+      const nx = (minX + maxX) * 0.5;
+      const ny = (minY + maxY) * 0.5 - fh * 0.06;
+      const nr = Math.max(fw, fh) * 0.62;
 
-    let skinWeight = 0, sumX = 0, sumY = 0, diffAcc = 0;
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const idx = (y * W + x) * 4;
-        const r = img[idx], g = img[idx + 1], b = img[idx + 2];
-        const yVal = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        luma[y * W + x] = yVal;
+      if (state.faceDetected) {
+        const dx = nx - state.prevHeadNx;
+        const dy = ny - state.prevHeadNy;
+        const instMotion = Math.min(1, (Math.hypot(dx, dy) / Math.max(0.016, frameDt)) * 0.45);
+        state.headMotion = state.headMotion * 0.8 + instMotion * 0.2;
+      }
+      state.prevHeadNx = nx;
+      state.prevHeadNy = ny;
+      state.targetHead = { nx, ny, nr };
+      state.faceLostSec = 0;
+      state.faceDetected = true;
 
-        if (state.prevLumaFrame) {
-          diffAcc += Math.abs(yVal - state.prevLumaFrame[y * W + x]);
-        }
-        const cb = 128 - 0.1687 * r - 0.3313 * g + 0.5 * b;
-        const cr = 128 + 0.5 * r - 0.4187 * g - 0.0813 * b;
-        if (r > 60 && cr > 132 && cr < 178 && cb > 76 && cb < 128) {
-          const centerBias = 1.2 - Math.hypot(x / W - 0.5, y / H - 0.48);
-          const w = Math.max(0.1, centerBias);
-          skinWeight += w;
-          sumX += (x / W) * w;
-          sumY += (y / H) * w;
+      const blendMap = {};
+      if (result.faceBlendshapes && result.faceBlendshapes.length > 0) {
+        const cats = result.faceBlendshapes[0].categories;
+        const bAlpha = 1 - Math.exp(-frameDt * 5.0);
+        for (let i = 0; i < cats.length; i++) {
+          const name = cats[i].categoryName;
+          const score = cats[i].score;
+          blendMap[name] = score;
+          const prev = state.smoothBlendMap[name];
+          state.smoothBlendMap[name] = (prev === undefined) ? score : (prev + (score - prev) * bAlpha);
         }
       }
-    }
-    state.prevLumaFrame = luma;
+      state.latestBlendMap = blendMap;
 
-    if (skinWeight > 18) {
-      state.faceDetected = true;
-      state.targetHead = {
-        nx: sumX / skinWeight,
-        ny: Math.max(0.2, sumY / skinWeight - 0.04),
-        nr: 0.24
-      };
-      const motion = Math.min(1, (diffAcc / (W * H)) * 18);
-      const pseudoBlend = {
-        jawOpen: Math.min(1, audio.level * 0.9 + motion * 0.45),
-        browDownLeft: motion * 0.55 + audio.level * 0.4,
-        browDownRight: motion * 0.55 + audio.level * 0.4,
-        mouthSmileLeft: (motion > 0.12 && audio.level < 0.2) ? motion * 0.7 : 0,
-        mouthSmileRight: (motion > 0.12 && audio.level < 0.2) ? motion * 0.7 : 0
-      };
+      const blinkRaw = ((blendMap.eyeBlinkLeft || 0) + (blendMap.eyeBlinkRight || 0)) * 0.5;
+      const blinkBase = state.baselineMap
+        ? ((state.baselineMap.eyeBlinkLeft || 0) + (state.baselineMap.eyeBlinkRight || 0)) * 0.5
+        : 0.18;
+      if (blinkRaw > Math.max(0.45, blinkBase + 0.24)) {
+        state.eyeClosedSec = Math.min(2.5, state.eyeClosedSec + frameDt);
+      } else {
+        state.eyeClosedSec = Math.max(0, state.eyeClosedSec - frameDt * 3.5);
+      }
+      const sustainedClose = state.eyeClosedSec > 0.55
+        ? Math.min(1, (state.eyeClosedSec - 0.55) / 0.8)
+        : 0;
+
+      if (!state.baselineMap && state.autoCalibFrames < 20) {
+        const roughSmile = ((blendMap.mouthSmileLeft || 0) + (blendMap.mouthSmileRight || 0)) * 0.5;
+        const roughBrow = ((blendMap.browDownLeft || 0) + (blendMap.browDownRight || 0)) * 0.5;
+        if (roughSmile < 0.20 && (blendMap.jawOpen || 0) < 0.16 && roughBrow < 0.16) {
+          state.autoCalibFrames++;
+          for (const k in blendMap) {
+            state.autoCalibAccum[k] = (state.autoCalibAccum[k] || 0) + blendMap[k] / 20;
+          }
+          if (state.autoCalibFrames === 20) {
+            state.baselineMap = Object.assign({}, state.autoCalibAccum);
+          }
+        }
+      }
+
       const evaluated = evaluateEmotions(
         state.themeId,
-        pseudoBlend,
-        null,
-        audio.level,
-        motion,
-        { voiceStrain: audio.strain, jawSpeed: motion * 0.5 }
+        state.smoothBlendMap,
+        state.baselineMap,
+        shout,
+        state.headMotion,
+        sustainedClose
       );
       state.targetRatios = evaluated.ratios;
       state.targetIntensity = evaluated.intensity;
     } else {
-      state.faceDetected = false;
-      const decayed = stepNoFaceInertia(state.targetRatios, state.targetIntensity, audio.level, audio.strain, frameDt);
+      state.faceLostSec = (state.faceLostSec || 0) + frameDt;
+      if (state.faceLostSec >= 0.45) {
+        state.faceDetected = false;
+      }
+      const decayed = stepNoFaceInertia(state.targetRatios, state.targetIntensity, shout, frameDt);
       state.targetRatios = decayed.ratios;
       state.targetIntensity = decayed.intensity;
     }
@@ -1047,6 +809,8 @@
 
   function stepInferenceAndSmoothing(dt) {
     if (state.mode === 'idle') return;
+
+    sampleLoudVoice(dt);
 
     if (state.mode === 'video') {
       if (dom.demoVideo && dom.demoVideo.readyState >= 2) {
@@ -1058,8 +822,8 @@
       processActiveVideoFrame(dom.video);
     }
 
-    const gridAlpha = 1 - Math.exp(-dt * 11.5);
-    const pillAlpha = 1 - Math.exp(-dt * 5.2);
+    const gridAlpha = 1 - Math.exp(-dt * 3.6);
+    const pillAlpha = 1 - Math.exp(-dt * 2.1);
 
     let sumGrid = 0;
     let sumPill = 0;
@@ -1100,15 +864,15 @@
     } else if (state.peakHoldTimer > 0) {
       state.peakHoldTimer -= dt;
     } else {
-      state.peakIntensity = Math.max(state.smoothIntensity, state.peakIntensity - dt * 0.18);
+      state.peakIntensity = Math.max(state.smoothIntensity, state.peakIntensity - dt * 0.16);
     }
 
     const targetAlpha = state.faceDetected ? 1 : 0;
-    state.faceAlpha += (targetAlpha - state.faceAlpha) * (1 - Math.exp(-dt * 14));
+    state.faceAlpha += (targetAlpha - state.faceAlpha) * (1 - Math.exp(-dt * 12));
 
     const theme = THEMES[state.themeId];
     const targetRGB = hexToRgb(theme.dimensions[state.pillDominantIdx].color);
-    const colorAlpha = 1 - Math.exp(-dt * 10);
+    const colorAlpha = 1 - Math.exp(-dt * 8);
     for (let c = 0; c < 3; c++) {
       state.circleRGB[c] += (targetRGB[c] - state.circleRGB[c]) * colorAlpha;
     }
@@ -1119,7 +883,7 @@
       state.lastSampleSec = -1;
     }
 
-    if (state.lastSampleSec < 0 || chartTime - state.lastSampleSec >= 0.05) {
+    if (state.lastSampleSec < 0 || chartTime - state.lastSampleSec >= 0.08) {
       state.history.push({
         t: chartTime,
         ratios: Float32Array.from(state.smoothRatios)
@@ -1179,7 +943,7 @@
         state.smoothHead.inited = true;
       }
     } else {
-      const posAlpha = 1 - Math.exp(-dt * 16);
+      const posAlpha = 1 - Math.exp(-dt * 15);
       state.smoothHead.x += (targetX - state.smoothHead.x) * posAlpha;
       state.smoothHead.y += (targetY - state.smoothHead.y) * posAlpha;
       state.smoothHead.r += (targetR - state.smoothHead.r) * posAlpha;
@@ -1309,11 +1073,11 @@
       }
     }
     if (state.mode !== 'idle') {
-      if (visible.length === 0 || nowT - visible[visible.length - 1].t > 0.005) {
+      if (visible.length === 0 || nowT - visible[visible.length - 1].t > 0.01) {
         visible.push({ t: nowT, ratios: Float32Array.from(state.smoothRatios) });
       }
       if (visible.length === 1) {
-        visible.unshift({ t: Math.max(0, nowT - 0.05), ratios: visible[0].ratios });
+        visible.unshift({ t: Math.max(0, nowT - 0.08), ratios: visible[0].ratios });
       }
     }
 
@@ -1694,7 +1458,7 @@
     }
 
     uiDomTick += dt;
-    if (uiDomTick >= 0.045) {
+    if (uiDomTick >= 0.05) {
       uiDomTick = 0;
       updateDashboardDOM();
     }
@@ -1804,7 +1568,7 @@
     bindEvents();
     registerPWA();
     requestAnimationFrame(mainLoop);
-    setTimeout(() => initFaceLandmarker(), 120);
+    setTimeout(() => initFaceLandmarker(), 80);
   }
 
   bootstrap();
