@@ -1,11 +1,11 @@
 /**
  * app.js
- * 端侧 60FPS 实时前置情绪分析仪核心控制器
- * - MediaPipe Face Landmarker 多镜像自动回退加载 (本地 ./vendor -> 国内友好 CDN / HF-Mirror -> 光学运动降级)
- * - Web Audio API 可选麦克风声压包络融合
- * - 1:1 复刻原视频动态变色头部追踪圆圈 + 折线箭头胶囊 (带独立 EMA 滞后平滑)
- * - 1:1 复刻 100% 堆叠面积图 (零接缝分层样条绘制 + 色块内动态中文标签 + 右缘实时游标圆点)
- * - 47s 名场面模式直接加载 B 站真实裁剪原视频 demo.mp4 + 原声音轨与时间轴同步
+ * 端侧 60FPS 实时微表情与声纹情绪遥测控制器（真机摄像头 + 任意视频统一原生推理）
+ * - MediaPipe Face Landmarker 多镜像自动回退加载 (本地 ./vendor -> 国内友好 CDN / HF-Mirror -> 光学降级)
+ * - Web Audio API 实时音频波形 & 高频声带紧绷度 (950Hz~3600Hz) 多模态声纹融合（支持真机麦克风与任意视频原声）
+ * - 动态变色头部追踪圆圈 + 折线箭头胶囊 (带独立 EMA 滞后平滑，自动适配 cover/contain 任意长宽比视频)
+ * - 100% 堆叠面积图 (零接缝分层样条绘制 + 色块内动态中文标签 + 右缘实时游标圆点)
+ * - 一键导入/拖拽任意本地视频实时分析 + 一键合成 720×1280 (9:16) 高清情绪战报长图
  */
 (function () {
   'use strict';
@@ -23,12 +23,14 @@
     };
   }
 
-  const { THEMES, evaluateEmotions, ratiosToExactPercentages, evaluateDemoTimeline } = window.EmotionThemes;
+  const { THEMES, evaluateEmotions, stepNoFaceInertia, ratiosToExactPercentages } = window.EmotionThemes;
 
   const state = {
     themeId: 'meme',
-    mode: 'idle',
+    mode: 'idle', // 'idle' | 'live' | 'video'
     facingMode: 'user',
+    videoLabel: '回马喷原片',
+    customVideoUrl: null,
     startTimeMs: 0,
     elapsedSec: 0,
 
@@ -38,15 +40,23 @@
     useOpticalFallback: false,
     lastMpTimestamp: 0,
     lastVideoTime: -1,
+    lastInferenceMs: 0,
 
-    demoVideoReady: false,
+    videoReady: false,
     mediaStream: null,
     micEnabled: false,
     audioStream: null,
     audioCtx: null,
     analyser: null,
-    audioData: null,
+    micTimeData: null,
+    micFreqData: null,
+    videoMediaSource: null,
+    videoAnalyser: null,
+    videoTimeData: null,
+    videoFreqData: null,
+    audioRollingPeak: 0.16,
     audioLevel: 0,
+    audioStrain: 0,
 
     faceDetected: false,
     faceAlpha: 0,
@@ -55,22 +65,24 @@
     prevHeadNx: 0.5,
     prevHeadNy: 0.45,
     headMotion: 0,
+    prevJawOpen: 0,
+    jawSpeed: 0,
 
     latestBlendMap: {},
     baselineMap: null,
     autoCalibFrames: 0,
     autoCalibAccum: {},
 
-    targetRatios: [0.65, 0.20, 0, 0.03, 0, 0, 0, 0.04, 0.08, 0],
-    smoothRatios: [0.65, 0.20, 0, 0.03, 0, 0, 0, 0.04, 0.08, 0],
-    pillRatios:   [0.65, 0.20, 0, 0.03, 0, 0, 0, 0.04, 0.08, 0],
-    gridPercentages: [65, 20, 0, 3, 0, 0, 0, 4, 8, 0],
+    targetRatios: [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
+    smoothRatios: [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
+    pillRatios:   [0.72, 0.14, 0, 0.02, 0, 0, 0, 0.04, 0.08, 0],
+    gridPercentages: [72, 14, 0, 2, 0, 0, 0, 4, 8, 0],
     dominantIdx: 0,
     pillDominantIdx: 0,
 
-    targetIntensity: 0.24,
-    smoothIntensity: 0.24,
-    peakIntensity: 0.24,
+    targetIntensity: 0.16,
+    smoothIntensity: 0.16,
+    peakIntensity: 0.16,
     peakHoldTimer: 0,
 
     circleRGB: [68, 206, 155],
@@ -86,13 +98,17 @@
   };
 
   const dom = {
+    hudShell: document.getElementById('hud-shell'),
     video: document.getElementById('camera-video'),
     demoVideo: document.getElementById('demo-video'),
+    videoFileInput: document.getElementById('video-file-input'),
     faceCanvas: document.getElementById('face-overlay-canvas'),
     chartCanvas: document.getElementById('area-chart-canvas'),
     startOverlay: document.getElementById('start-overlay'),
     btnStartCamera: document.getElementById('btn-start-camera'),
     btnStartDemo: document.getElementById('btn-start-demo'),
+    btnStartUpload: document.getElementById('btn-start-upload'),
+    btnUploadVideo: document.getElementById('btn-upload-video'),
     btnDemoSound: document.getElementById('btn-demo-sound'),
     btnSwitchLive: document.getElementById('btn-switch-live'),
     envWarning: document.getElementById('env-warning'),
@@ -140,7 +156,7 @@
   }
 
   function formatMMSS(sec) {
-    const total = Math.max(0, Math.floor(sec));
+    const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
     const m = String(Math.floor(total / 60)).padStart(2, '0');
     const s = String(total % 60).padStart(2, '0');
     return `${m}:${s}`;
@@ -150,6 +166,32 @@
     dom.engineDot.className = `status-dot ${type}`;
     dom.engineText.textContent = text;
     dom.engineBadge.classList.toggle('subtle', subtle);
+  }
+
+  function getVideoDisplayRect(videoEl, boxW, boxH, isLiveCamera) {
+    const vw = (videoEl && videoEl.videoWidth) || boxW || 640;
+    const vh = (videoEl && videoEl.videoHeight) || boxH || 480;
+    const ratio = vw / Math.max(1, vh);
+    const fit = isLiveCamera ? 'cover' : ((ratio >= 1.52 || ratio <= 0.86) ? 'contain' : 'cover');
+    const scale = fit === 'contain' ? Math.min(boxW / vw, boxH / vh) : Math.max(boxW / vw, boxH / vh);
+    const rw = vw * scale;
+    const rh = vh * scale;
+    const ox = (boxW - rw) * 0.5;
+    const oy = (boxH - rh) * 0.5;
+    return { vw, vh, fit, scale, rw, rh, ox, oy };
+  }
+
+  function applyDemoVideoFit() {
+    if (!dom.demoVideo || !dom.demoVideo.videoWidth) return;
+    const vw = dom.demoVideo.videoWidth;
+    const vh = dom.demoVideo.videoHeight;
+    const ratio = vw / Math.max(1, vh);
+    const fit = (ratio >= 1.52 || ratio <= 0.86) ? 'contain' : 'cover';
+    dom.demoVideo.style.inset = '0';
+    dom.demoVideo.style.width = '100%';
+    dom.demoVideo.style.height = '100%';
+    dom.demoVideo.style.objectFit = fit;
+    dom.demoVideo.style.objectPosition = 'center center';
   }
 
   function buildEmotionGrid() {
@@ -186,8 +228,11 @@
     dom.intensityClip.style.clipPath = `inset(0 ${100 - pctInt}% 0 0 round 999px)`;
     dom.intensityPeak.style.left = `${Math.min(99.5, Math.max(0.5, peakInt))}%`;
 
-    if (state.mode === 'demo') {
-      dom.timerText.textContent = `${formatMMSS(state.elapsedSec % 47)} / 00:47`;
+    if (state.mode === 'video' && dom.demoVideo) {
+      const dur = Number.isFinite(dom.demoVideo.duration) && dom.demoVideo.duration > 0
+        ? formatMMSS(dom.demoVideo.duration)
+        : 'LIVE';
+      dom.timerText.textContent = `${formatMMSS(state.elapsedSec)} / ${dur}`;
     } else if (state.mode === 'live') {
       dom.timerText.textContent = `${formatMMSS(state.elapsedSec)} / LIVE`;
     } else {
@@ -239,172 +284,165 @@
     }
   }
 
-  async function initFaceLandmarker() {
-    if (state.mpReady || state.mpLoading) return state.mpReady;
+  let mpInitPromise = null;
+
+  function initFaceLandmarker() {
+    if (state.mpReady) return Promise.resolve(true);
+    if (mpInitPromise) return mpInitPromise;
+
     state.mpLoading = true;
-    setEngineStatus('loading', '正在加载端侧 52 维微表情模型...');
-
-    const hasLocalVendor = await probeUrl('./vendor/face_landmarker.task', 1500);
-    const hasLocalBundle = hasLocalVendor && await probeUrl('./vendor/vision_bundle.mjs', 1500);
-
-    const bundleSources = [];
-    if (hasLocalBundle) {
-      bundleSources.push({
-        mjs: new URL('./vendor/vision_bundle.mjs', location.href).href,
-        wasm: new URL('./vendor/wasm', location.href).href,
-        tag: '本地自托管'
-      });
-    }
-    bundleSources.push(
-      {
-        mjs: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-        wasm: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-        tag: 'Fastly CDN'
-      },
-      {
-        mjs: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-        wasm: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/wasm',
-        tag: 'Unpkg CDN'
-      },
-      {
-        mjs: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-        wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-        tag: 'jsDelivr'
+    mpInitPromise = (async () => {
+      if (state.mode !== 'idle') {
+        setEngineStatus('loading', '正在加载端侧 52 维微表情模型...');
       }
-    );
 
-    const modelUrls = [];
-    if (hasLocalVendor) {
-      modelUrls.push(new URL('./vendor/face_landmarker.task', location.href).href);
-    }
-    modelUrls.push(
-      'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
-      'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
-      'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
-    );
+      const hasLocalVendor = await probeUrl('./vendor/face_landmarker.task', 1500);
+      const hasLocalBundle = hasLocalVendor && await probeUrl('./vendor/vision_bundle.mjs', 1500);
 
-    let visionModule = null;
-    let fileset = null;
-
-    for (const src of bundleSources) {
-      try {
-        setEngineStatus('loading', `加载视觉引擎 (${src.tag})...`);
-        visionModule = await import(src.mjs);
-        fileset = await visionModule.FilesetResolver.forVisionTasks(src.wasm);
-        break;
-      } catch (err) {
-        console.warn('[MediaPipe] Bundle mirror failed:', src.tag, err);
+      const bundleSources = [];
+      if (hasLocalBundle) {
+        bundleSources.push({
+          mjs: new URL('./vendor/vision_bundle.mjs', location.href).href,
+          wasm: new URL('./vendor/wasm', location.href).href,
+          tag: '本地自托管'
+        });
       }
-    }
+      bundleSources.push(
+        {
+          mjs: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+          wasm: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
+          tag: 'Fastly CDN'
+        },
+        {
+          mjs: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+          wasm: 'https://unpkg.com/@mediapipe/tasks-vision@0.10.18/wasm',
+          tag: 'Unpkg CDN'
+        },
+        {
+          mjs: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+          wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
+          tag: 'jsDelivr'
+        }
+      );
 
-    if (visionModule && fileset) {
-      for (const modelPath of modelUrls) {
-        for (const delegate of ['GPU', 'CPU']) {
-          try {
-            setEngineStatus('loading', `初始化面部网格 (${delegate})...`);
-            state.faceLandmarker = await visionModule.FaceLandmarker.createFromOptions(fileset, {
-              baseOptions: {
-                modelAssetPath: modelPath,
-                delegate
-              },
-              runningMode: 'VIDEO',
-              numFaces: 1,
-              outputFaceBlendshapes: true,
-              outputFacialTransformationMatrixes: false
-            });
-            state.mpReady = true;
-            state.mpLoading = false;
-            state.useOpticalFallback = false;
-            setEngineStatus('', `端侧 52 维微表情引擎 (${delegate})`, true);
-            return true;
-          } catch (err) {
-            console.warn('[MediaPipe] Model/delegate attempt failed:', modelPath, delegate, err);
+      const modelUrls = [];
+      if (hasLocalVendor) {
+        modelUrls.push(new URL('./vendor/face_landmarker.task', location.href).href);
+      }
+      modelUrls.push(
+        'https://hf-mirror.com/ipsilondev/mediapipe-face-landmarker/resolve/main/face_landmarker.task',
+        'https://hf-mirror.com/litert-community/MediaPipe-FaceLandmarker/resolve/main/face_landmarker.task',
+        'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
+      );
+
+      let visionModule = null;
+      let fileset = null;
+
+      for (const src of bundleSources) {
+        try {
+          if (state.mode !== 'idle') setEngineStatus('loading', `加载视觉引擎 (${src.tag})...`);
+          visionModule = await import(src.mjs);
+          fileset = await visionModule.FilesetResolver.forVisionTasks(src.wasm);
+          break;
+        } catch (err) {
+          console.warn('[MediaPipe] Bundle mirror failed:', src.tag, err);
+        }
+      }
+
+      if (visionModule && fileset) {
+        for (const modelPath of modelUrls) {
+          for (const delegate of ['GPU', 'CPU']) {
+            try {
+              if (state.mode !== 'idle') setEngineStatus('loading', `初始化面部网格 (${delegate})...`);
+              state.faceLandmarker = await visionModule.FaceLandmarker.createFromOptions(fileset, {
+                baseOptions: {
+                  modelAssetPath: modelPath,
+                  delegate
+                },
+                runningMode: 'VIDEO',
+                numFaces: 1,
+                minFaceDetectionConfidence: 0.32,
+                minFacePresenceConfidence: 0.32,
+                minTrackingConfidence: 0.30,
+                outputFaceBlendshapes: true,
+                outputFacialTransformationMatrixes: false
+              });
+              state.mpReady = true;
+              state.mpLoading = false;
+              state.useOpticalFallback = false;
+              refreshActiveEngineBadge();
+              return true;
+            } catch (err) {
+              console.warn('[MediaPipe] Model/delegate attempt failed:', modelPath, delegate, err);
+            }
           }
         }
       }
-    }
 
-    state.mpLoading = false;
-    state.useOpticalFallback = true;
-    setEngineStatus('warn', '离线轻量视觉引擎 (建议运行 download_vendor 缓存模型)');
-    return false;
+      state.mpLoading = false;
+      state.useOpticalFallback = true;
+      setEngineStatus('warn', '离线轻量视觉引擎');
+      return false;
+    })();
+
+    return mpInitPromise;
   }
 
-  function checkEnvironmentTips() {
-    const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
-    const insecure = !window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
-
-    if (insecure) {
-      dom.envWarning.classList.remove('hidden');
-      dom.envWarning.innerHTML =
-        '⚠️ 当前为非加密 <code>http://</code> 局域网地址，手机浏览器会禁止开启前置摄像头。请使用 <code>https://</code> 链接（点击右上角 📱 查看配置说明），或先体验下方 47s 原片。';
-    } else if (isWeChat) {
-      dom.envWarning.classList.remove('hidden');
-      dom.envWarning.innerHTML =
-        '💡 检测到微信内置浏览器：点击上方按钮即可直接授权；若个别机型弹窗被拦截，请点右上角 <code>···</code> 选择「在默认浏览器中打开」。';
+  function refreshActiveEngineBadge() {
+    if (state.mode === 'live') {
+      setEngineStatus('', state.mpReady ? '端侧 52 维微表情实时推理中' : '正在初始化端侧引擎...', state.mpReady);
+    } else if (state.mode === 'video') {
+      setEngineStatus('', state.mpReady ? `端侧实时推理中 · ${state.videoLabel}` : `正在加载模型 · ${state.videoLabel}`, state.mpReady);
+    } else if (state.mpReady) {
+      setEngineStatus('', '端侧 52 维微表情引擎已就绪', false);
     }
   }
 
-  async function startCamera(facing = state.facingMode) {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      dom.envWarning.classList.remove('hidden');
-      dom.envWarning.innerHTML =
-        '❌ 当前浏览器环境禁用了摄像头 API（通常是因为使用了非 <code>https://</code> 链接，或内置浏览器拦截）。请切换至 Safari / Chrome 访问 HTTPS 链接。';
-      return;
-    }
+  function resetTelemetrySession() {
+    state.startTimeMs = performance.now();
+    state.elapsedSec = 0;
+    state.lastVideoTime = -1;
+    state.lastInferenceMs = performance.now();
+    state.history = [];
+    state.lastSampleSec = -1;
+    state.smoothHead.inited = false;
+    state.faceDetected = false;
+    state.baselineMap = null;
+    state.autoCalibFrames = 0;
+    state.autoCalibAccum = {};
+    state.prevJawOpen = 0;
+    state.jawSpeed = 0;
+    state.audioRollingPeak = 0.16;
+    state.audioLevel = 0;
+    state.audioStrain = 0;
+    state.peakIntensity = 0.16;
+  }
 
+  async function connectVideoAnalyserIfRunning() {
+    if (!dom.demoVideo) return;
     try {
-      setEngineStatus('loading', '请求前置摄像头权限...');
-      if (dom.demoVideo) {
-        dom.demoVideo.pause();
-        dom.demoVideo.classList.add('hidden');
+      const AudioContextCls = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCls) return;
+      if (!state.audioCtx) state.audioCtx = new AudioContextCls();
+      if (state.audioCtx.state === 'suspended') {
+        await Promise.race([
+          state.audioCtx.resume().catch(() => {}),
+          new Promise((r) => setTimeout(r, 220))
+        ]);
       }
-      if (dom.btnDemoSound) dom.btnDemoSound.classList.add('hidden');
-      dom.video.classList.remove('hidden');
-
-      if (state.mediaStream) {
-        state.mediaStream.getTracks().forEach((t) => t.stop());
+      if (state.audioCtx.state === 'running' && !state.videoMediaSource) {
+        state.videoMediaSource = state.audioCtx.createMediaElementSource(dom.demoVideo);
+        const analyser = state.audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.58;
+        state.videoMediaSource.connect(analyser);
+        analyser.connect(state.audioCtx.destination);
+        state.videoAnalyser = analyser;
+        state.videoTimeData = new Uint8Array(analyser.fftSize);
+        state.videoFreqData = new Uint8Array(analyser.frequencyBinCount);
       }
-
-      const constraints = {
-        video: {
-          facingMode: { ideal: facing },
-          width: { ideal: 720 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 30 }
-        },
-        audio: false
-      };
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      state.mediaStream = stream;
-      state.facingMode = facing;
-      dom.video.classList.toggle('no-mirror', facing === 'environment');
-      dom.video.srcObject = stream;
-      await dom.video.play();
-
-      state.mode = 'live';
-      state.startTimeMs = performance.now();
-      state.elapsedSec = 0;
-      state.history = [];
-      state.lastSampleSec = -1;
-      state.smoothHead.inited = false;
-      state.baselineMap = null;
-      state.autoCalibFrames = 0;
-      state.autoCalibAccum = {};
-
-      dom.startOverlay.classList.add('hidden');
-      dom.btnSwitchLive.classList.add('hidden');
-
-      initFaceLandmarker();
     } catch (err) {
-      console.error('[Camera] getUserMedia failed:', err);
-      dom.envWarning.classList.remove('hidden');
-      const isDenied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
-      dom.envWarning.innerHTML = isDenied
-        ? '⚠️ 摄像头权限被拒绝。请在浏览器地址栏设置中允许摄像头权限，或在系统默认浏览器 (Safari / Chrome) 中打开。'
-        : `⚠️ 无法启动摄像头 (${err.name || '未知错误'})。您也可以先点击下方按钮观看 47s 名场面原片。`;
-      setEngineStatus('warn', '等待摄像头授权');
+      console.warn('[VideoAudio] Analyser hook skipped:', err);
     }
   }
 
@@ -412,6 +450,7 @@
     if (state.micEnabled) {
       state.micEnabled = false;
       state.audioLevel = 0;
+      state.audioStrain = 0;
       dom.btnMic.classList.remove('active-mic');
       if (state.audioStream) {
         state.audioStream.getTracks().forEach((t) => t.stop());
@@ -432,71 +471,180 @@
 
       const source = state.audioCtx.createMediaStreamSource(aStream);
       const analyser = state.audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.65;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.6;
       source.connect(analyser);
 
       state.analyser = analyser;
-      state.audioData = new Uint8Array(analyser.frequencyBinCount);
+      state.micTimeData = new Uint8Array(analyser.fftSize);
+      state.micFreqData = new Uint8Array(analyser.frequencyBinCount);
       state.micEnabled = true;
       dom.btnMic.classList.add('active-mic');
     } catch (err) {
       console.warn('[Mic] Audio permission declined:', err);
-      alert('未能开启麦克风（可能未授权或非 HTTPS 环境），将继续使用纯视觉微表情分析。');
+      alert('未能开启麦克风（可能未授权或非 HTTPS 环境），将继续使用视觉微表情分析。');
     }
   }
 
-  function sampleAudioLevel() {
-    if (!state.micEnabled || !state.analyser || !state.audioData) {
-      state.audioLevel *= 0.85;
-      return state.audioLevel;
+  function sampleActiveAudio() {
+    let analyser = null;
+    let timeBuf = null;
+    let freqBuf = null;
+
+    if (state.mode === 'live' && state.micEnabled && state.analyser) {
+      analyser = state.analyser;
+      timeBuf = state.micTimeData;
+      freqBuf = state.micFreqData;
+    } else if (state.mode === 'video' && state.videoAnalyser && dom.demoVideo && !dom.demoVideo.muted && !dom.demoVideo.paused) {
+      analyser = state.videoAnalyser;
+      timeBuf = state.videoTimeData;
+      freqBuf = state.videoFreqData;
     }
-    state.analyser.getByteTimeDomainData(state.audioData);
+
+    if (!analyser || !timeBuf || !freqBuf) {
+      state.audioLevel *= 0.84;
+      state.audioStrain *= 0.84;
+      return { level: state.audioLevel, strain: state.audioStrain };
+    }
+
+    analyser.getByteTimeDomainData(timeBuf);
     let sumSq = 0;
-    for (let i = 0; i < state.audioData.length; i++) {
-      const norm = (state.audioData[i] - 128) / 128;
+    for (let i = 0; i < timeBuf.length; i++) {
+      const norm = (timeBuf[i] - 128) / 128;
       sumSq += norm * norm;
     }
-    const rms = Math.sqrt(sumSq / state.audioData.length);
-    const mapped = Math.max(0, Math.min(1, (rms - 0.02) / 0.20));
-    state.audioLevel = state.audioLevel * 0.72 + mapped * 0.28;
-    return state.audioLevel;
+    const rms = Math.sqrt(sumSq / timeBuf.length);
+
+    state.audioRollingPeak = Math.max(0.10, Math.max(rms, state.audioRollingPeak * 0.9992));
+    const refPeak = Math.max(0.15, state.audioRollingPeak * 0.88);
+    const instLevel = Math.max(0, Math.min(1, (rms - 0.014) / refPeak));
+
+    analyser.getByteFrequencyData(freqBuf);
+    const sr = (state.audioCtx && state.audioCtx.sampleRate) || 48000;
+    const binHz = sr / analyser.fftSize;
+    const lowStart = Math.max(1, Math.round(140 / binHz));
+    const lowEnd = Math.max(lowStart + 1, Math.round(700 / binHz));
+    const hiStart = Math.max(lowEnd + 1, Math.round(950 / binHz));
+    const hiEnd = Math.min(freqBuf.length - 1, Math.round(3600 / binHz));
+
+    let lowSum = 0, lowCnt = 0;
+    for (let b = lowStart; b <= lowEnd; b++) {
+      lowSum += freqBuf[b];
+      lowCnt++;
+    }
+    let hiSum = 0, hiCnt = 0;
+    for (let b = hiStart; b <= hiEnd; b++) {
+      hiSum += freqBuf[b];
+      hiCnt++;
+    }
+
+    const lowAvg = lowCnt > 0 ? lowSum / lowCnt : 1;
+    const hiAvg = hiCnt > 0 ? hiSum / hiCnt : 0;
+    let instStrain = 0;
+    if (rms > 0.018 && hiAvg > 18) {
+      const ratio = hiAvg / Math.max(20, lowAvg * 0.82);
+      instStrain = Math.max(0, Math.min(1, (ratio - 0.46) / 0.72)) * Math.min(1, instLevel * 1.35);
+    }
+
+    state.audioLevel = state.audioLevel * 0.68 + instLevel * 0.32;
+    state.audioStrain = state.audioStrain * 0.68 + instStrain * 0.32;
+    return { level: state.audioLevel, strain: state.audioStrain };
+  }
+
+  function checkEnvironmentTips() {
+    const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+    const insecure = !window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
+
+    if (insecure) {
+      dom.envWarning.classList.remove('hidden');
+      dom.envWarning.innerHTML =
+        '⚠️ 当前为非加密 <code>http://</code> 局域网地址，手机浏览器会禁止开启摄像头。请访问 <code>https://</code> 链接，或直接分析下方原片/本地视频。';
+    } else if (isWeChat) {
+      dom.envWarning.classList.remove('hidden');
+      dom.envWarning.innerHTML =
+        '💡 检测到微信内置浏览器：点击上方按钮可直接授权；若个别机型弹窗被拦截，请点右上角 <code>···</code> 选择「在默认浏览器中打开」。';
+    }
+  }
+
+  async function startCamera(facing = state.facingMode) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      dom.envWarning.classList.remove('hidden');
+      dom.envWarning.innerHTML =
+        '❌ 当前浏览器环境禁用了摄像头 API（通常是因为使用了非 <code>https://</code> 链接）。请切换至 Safari / Chrome 访问 HTTPS 链接。';
+      return;
+    }
+
+    try {
+      setEngineStatus('loading', '请求前置摄像头权限...');
+      if (dom.demoVideo) {
+        dom.demoVideo.pause();
+        dom.demoVideo.classList.add('hidden');
+      }
+      if (dom.btnDemoSound) dom.btnDemoSound.classList.add('hidden');
+      dom.video.classList.remove('hidden');
+
+      if (state.mediaStream) {
+        state.mediaStream.getTracks().forEach((t) => t.stop());
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 720 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 }
+        },
+        audio: false
+      });
+      state.mediaStream = stream;
+      state.facingMode = facing;
+      dom.video.classList.toggle('no-mirror', facing === 'environment');
+      dom.video.srcObject = stream;
+      await dom.video.play();
+
+      state.mode = 'live';
+      resetTelemetrySession();
+
+      dom.startOverlay.classList.add('hidden');
+      dom.btnSwitchLive.classList.add('hidden');
+
+      initFaceLandmarker();
+      refreshActiveEngineBadge();
+    } catch (err) {
+      console.error('[Camera] getUserMedia failed:', err);
+      dom.envWarning.classList.remove('hidden');
+      const isDenied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
+      dom.envWarning.innerHTML = isDenied
+        ? '⚠️ 摄像头权限被拒绝。请在浏览器地址栏设置中允许摄像头权限，或在系统默认浏览器中打开。'
+        : `⚠️ 无法启动摄像头 (${err.name || '未知错误'})。您也可以点击下方按钮直接对回马喷原片或任意本地视频进行实时分析。`;
+      setEngineStatus('warn', '等待摄像头授权');
+    }
   }
 
   function updateSoundBtnUI() {
     if (!dom.btnDemoSound || !dom.demoVideo) return;
     if (dom.demoVideo.muted) {
-      dom.btnDemoSound.textContent = '🔇 点击开启原声';
+      dom.btnDemoSound.textContent = '🔇 点击开启原声与声纹';
       dom.btnDemoSound.classList.add('muted-warn');
     } else {
-      dom.btnDemoSound.textContent = '🔊 原声开启';
+      dom.btnDemoSound.textContent = '🔊 原声+声纹开启';
       dom.btnDemoSound.classList.remove('muted-warn');
     }
   }
 
-  function adjustDemoVideoFraming() {
-    if (!dom.demoVideo || !dom.demoVideo.videoWidth) return;
-    const vw = dom.demoVideo.videoWidth;
-    const vh = dom.demoVideo.videoHeight;
-    if (vh / vw > 1.35) {
-      dom.demoVideo.style.height = '215%';
-      dom.demoVideo.style.objectPosition = 'center top';
-    } else {
-      dom.demoVideo.style.height = '100%';
-      dom.demoVideo.style.objectPosition = 'center center';
-    }
-  }
-
-  function toggleDemoSound() {
+  async function toggleDemoSound() {
     if (!dom.demoVideo) return;
     dom.demoVideo.muted = !dom.demoVideo.muted;
-    if (!dom.demoVideo.muted && dom.demoVideo.paused) {
-      dom.demoVideo.play().catch(() => {});
+    if (!dom.demoVideo.muted) {
+      await connectVideoAnalyserIfRunning();
+      if (dom.demoVideo.paused) {
+        dom.demoVideo.play().catch(() => {});
+      }
     }
     updateSoundBtnUI();
   }
 
-  async function startDemoMode() {
+  async function startVideoAnalysis(videoUrl, labelName) {
     if (state.mediaStream) {
       state.mediaStream.getTracks().forEach((t) => t.stop());
       state.mediaStream = null;
@@ -505,69 +653,91 @@
     dom.video.classList.add('hidden');
     dom.demoVideo.classList.remove('hidden');
 
-    state.mode = 'demo';
-    state.demoVideoReady = false;
-    state.startTimeMs = performance.now();
-    state.elapsedSec = 0;
-    state.history = [];
-    state.lastSampleSec = -1;
-    state.smoothHead.inited = false;
+    state.mode = 'video';
+    state.videoLabel = labelName || '视频实时分析';
+    state.videoReady = false;
+    resetTelemetrySession();
 
     dom.startOverlay.classList.add('hidden');
     dom.btnSwitchLive.classList.remove('hidden');
     dom.btnDemoSound.classList.remove('hidden');
 
-    try {
-      dom.demoVideo.currentTime = 0;
-    } catch (_) {}
+    const targetHref = new URL(videoUrl, location.href).href;
+    if (dom.demoVideo.src !== targetHref) {
+      dom.demoVideo.src = videoUrl;
+      dom.demoVideo.load();
+    } else {
+      try {
+        dom.demoVideo.currentTime = 0;
+      } catch (_) {}
+    }
+
+    initFaceLandmarker();
+    setEngineStatus('loading', `正在加载视频并启动实时推理 · ${state.videoLabel}`, false);
+
     dom.demoVideo.muted = false;
+    await connectVideoAnalyserIfRunning();
     updateSoundBtnUI();
-    setEngineStatus('loading', '正在加载 B 站 47s 红温原片...', false);
 
     try {
       await dom.demoVideo.play();
-      state.demoVideoReady = true;
-      adjustDemoVideoFraming();
+      state.videoReady = true;
+      applyDemoVideoFit();
       updateSoundBtnUI();
-      setEngineStatus('demo', '47s B站原片同步回放中', true);
+      refreshActiveEngineBadge();
     } catch (_) {
       try {
         dom.demoVideo.muted = true;
         await dom.demoVideo.play();
-        state.demoVideoReady = true;
-        adjustDemoVideoFraming();
+        state.videoReady = true;
+        applyDemoVideoFit();
         updateSoundBtnUI();
-        setEngineStatus('demo', '47s B站原片回放中', true);
+        refreshActiveEngineBadge();
       } catch (err2) {
-        console.warn('[DemoVideo] demo.mp4 load/play fallback:', err2);
-        state.demoVideoReady = false;
-        dom.demoVideo.classList.add('hidden');
-        dom.btnDemoSound.classList.add('hidden');
-        setEngineStatus('warn', '正在缓冲或未找到 demo.mp4，已启用备用示意', false);
+        console.warn('[VideoAnalysis] Video play failed:', err2);
+        setEngineStatus('warn', '视频加载失败，请点击 📂 选择任意本地视频分析', false);
       }
     }
+  }
+
+  function openVideoPicker() {
+    if (!dom.videoFileInput) return;
+    dom.videoFileInput.value = '';
+    dom.videoFileInput.click();
+  }
+
+  function handleCustomVideoFile(file) {
+    if (!file) return;
+    if (state.customVideoUrl) {
+      URL.revokeObjectURL(state.customVideoUrl);
+      state.customVideoUrl = null;
+    }
+    const objUrl = URL.createObjectURL(file);
+    state.customVideoUrl = objUrl;
+    const shortName = (file.name || '本地视频').replace(/\.[^.]+$/, '').slice(0, 14);
+    startVideoAnalysis(objUrl, shortName);
   }
 
   function calibrateBaselineNow() {
     if (Object.keys(state.latestBlendMap).length === 0) return;
     state.baselineMap = Object.assign({}, state.latestBlendMap);
-    const prevText = dom.engineText.textContent;
-    setEngineStatus('', '🎯 已按当前放松表情完成个人基线校准！', false);
-    setTimeout(() => {
-      if (state.mode === 'live') setEngineStatus('', prevText, true);
-    }, 1800);
+    setEngineStatus('', '🎯 已按当前表情完成基线校准！', false);
+    setTimeout(() => refreshActiveEngineBadge(), 1800);
   }
 
-  function processLiveVideoFrame() {
-    const video = dom.video;
+  function processActiveVideoFrame(video) {
     if (!video || video.readyState < 2 || video.videoWidth === 0) return;
-    if (video.currentTime === state.lastVideoTime) return;
+    if (video.currentTime === state.lastVideoTime && !video.paused) return;
     state.lastVideoTime = video.currentTime;
 
-    const voice = sampleAudioLevel();
+    const nowPerf = performance.now();
+    const frameDt = Math.min(0.15, Math.max(0.008, (nowPerf - (state.lastInferenceMs || nowPerf)) / 1000));
+    state.lastInferenceMs = nowPerf;
+
+    const audio = sampleActiveAudio();
 
     if (state.mpReady && state.faceLandmarker) {
-      let nowMs = performance.now();
+      let nowMs = Math.round(nowPerf);
       if (nowMs <= state.lastMpTimestamp) nowMs = state.lastMpTimestamp + 1;
       state.lastMpTimestamp = nowMs;
 
@@ -595,13 +765,14 @@
         const ny = (minY + maxY) * 0.5 - fh * 0.06;
         const nr = Math.max(fw, fh) * 0.62;
 
-        const dx = nx - state.prevHeadNx;
-        const dy = ny - state.prevHeadNy;
+        if (state.faceDetected) {
+          const dx = nx - state.prevHeadNx;
+          const dy = ny - state.prevHeadNy;
+          const instMotion = Math.min(1, (Math.hypot(dx, dy) / Math.max(0.016, frameDt)) * 0.55);
+          state.headMotion = state.headMotion * 0.75 + instMotion * 0.25;
+        }
         state.prevHeadNx = nx;
         state.prevHeadNy = ny;
-        const instMotion = Math.min(1, Math.hypot(dx, dy) * 28);
-        state.headMotion = state.headMotion * 0.78 + instMotion * 0.22;
-
         state.targetHead = { nx, ny, nr };
         state.faceDetected = true;
 
@@ -614,10 +785,15 @@
         }
         state.latestBlendMap = blendMap;
 
+        const curJaw = blendMap.jawOpen || 0;
+        const instJawSpeed = Math.min(1, (Math.abs(curJaw - state.prevJawOpen) / Math.max(0.016, frameDt)) * 0.28);
+        state.prevJawOpen = curJaw;
+        state.jawSpeed = state.jawSpeed * 0.72 + instJawSpeed * 0.28;
+
         if (!state.baselineMap && state.autoCalibFrames < 20) {
-          const roughSmile = ((blendMap.mouthSmileLeft || 0) + (blendMap.mouthSmileRight || 0)) * 0.5;
-          const roughJaw = blendMap.jawOpen || 0;
-          if (roughSmile < 0.22 && roughJaw < 0.18) {
+          const roughSmile = Math.max(blendMap.mouthSmileLeft || 0, blendMap.mouthSmileRight || 0);
+          const roughBrow = Math.max(blendMap.browDownLeft || 0, blendMap.browDownRight || 0);
+          if (roughSmile < 0.20 && curJaw < 0.14 && roughBrow < 0.14) {
             state.autoCalibFrames++;
             for (const k in blendMap) {
               state.autoCalibAccum[k] = (state.autoCalibAccum[k] || 0) + blendMap[k] / 20;
@@ -632,23 +808,34 @@
           state.themeId,
           blendMap,
           state.baselineMap,
-          voice,
-          state.headMotion
+          audio.level,
+          state.headMotion,
+          { voiceStrain: audio.strain, jawSpeed: state.jawSpeed }
         );
         state.targetRatios = evaluated.ratios;
         state.targetIntensity = evaluated.intensity;
       } else {
         state.faceDetected = false;
+        state.jawSpeed *= 0.8;
+        const decayed = stepNoFaceInertia(
+          state.targetRatios,
+          state.targetIntensity,
+          audio.level,
+          audio.strain,
+          frameDt
+        );
+        state.targetRatios = decayed.ratios;
+        state.targetIntensity = decayed.intensity;
       }
       return;
     }
 
     if (state.useOpticalFallback) {
-      runOpticalFallback(video, voice);
+      runOpticalFallback(video, audio, frameDt);
     }
   }
 
-  function runOpticalFallback(video, voice) {
+  function runOpticalFallback(video, audio, frameDt) {
     const W = 48, H = 48;
     if (!state.fallbackCanvas) {
       state.fallbackCanvas = document.createElement('canvas');
@@ -694,44 +881,41 @@
       };
       const motion = Math.min(1, (diffAcc / (W * H)) * 18);
       const pseudoBlend = {
-        jawOpen: Math.min(1, voice * 0.9 + motion * 0.45),
-        browDownLeft: motion * 0.55 + voice * 0.4,
-        browDownRight: motion * 0.55 + voice * 0.4,
-        mouthSmileLeft: (motion > 0.12 && voice < 0.2) ? motion * 0.7 : 0,
-        mouthSmileRight: (motion > 0.12 && voice < 0.2) ? motion * 0.7 : 0
+        jawOpen: Math.min(1, audio.level * 0.9 + motion * 0.45),
+        browDownLeft: motion * 0.55 + audio.level * 0.4,
+        browDownRight: motion * 0.55 + audio.level * 0.4,
+        mouthSmileLeft: (motion > 0.12 && audio.level < 0.2) ? motion * 0.7 : 0,
+        mouthSmileRight: (motion > 0.12 && audio.level < 0.2) ? motion * 0.7 : 0
       };
-      const evaluated = evaluateEmotions(state.themeId, pseudoBlend, null, voice, motion);
+      const evaluated = evaluateEmotions(
+        state.themeId,
+        pseudoBlend,
+        null,
+        audio.level,
+        motion,
+        { voiceStrain: audio.strain, jawSpeed: motion * 0.5 }
+      );
       state.targetRatios = evaluated.ratios;
       state.targetIntensity = evaluated.intensity;
     } else {
       state.faceDetected = false;
+      const decayed = stepNoFaceInertia(state.targetRatios, state.targetIntensity, audio.level, audio.strain, frameDt);
+      state.targetRatios = decayed.ratios;
+      state.targetIntensity = decayed.intensity;
     }
   }
 
-  function stepSimulationAndSmoothing(dt) {
+  function stepInferenceAndSmoothing(dt) {
     if (state.mode === 'idle') return;
 
-    if (state.mode === 'demo') {
-      if (state.demoVideoReady && dom.demoVideo && !dom.demoVideo.error && dom.demoVideo.readyState >= 2) {
-        if (dom.demoVideo.currentTime >= 47.0) {
-          dom.demoVideo.currentTime = 0;
-        }
-        state.elapsedSec = dom.demoVideo.currentTime;
-      } else {
-        state.elapsedSec = (performance.now() - state.startTimeMs) / 1000;
+    if (state.mode === 'video') {
+      if (dom.demoVideo && dom.demoVideo.readyState >= 2) {
+        state.elapsedSec = dom.demoVideo.currentTime || 0;
+        processActiveVideoFrame(dom.demoVideo);
       }
-      const demo = evaluateDemoTimeline(state.elapsedSec);
-      state.targetRatios = demo.ratios;
-      state.targetIntensity = demo.intensity;
-      state.faceDetected = demo.faceVisible;
-      state.targetHead = {
-        nx: demo.headX,
-        ny: demo.headY,
-        nr: demo.headRadiusNorm
-      };
     } else if (state.mode === 'live') {
       state.elapsedSec = (performance.now() - state.startTimeMs) / 1000;
-      processLiveVideoFrame();
+      processActiveVideoFrame(dom.video);
     }
 
     const gridAlpha = 1 - Math.exp(-dt * 11.5);
@@ -773,12 +957,10 @@
     if (state.smoothIntensity >= state.peakIntensity) {
       state.peakIntensity = state.smoothIntensity;
       state.peakHoldTimer = 1.4;
+    } else if (state.peakHoldTimer > 0) {
+      state.peakHoldTimer -= dt;
     } else {
-      if (state.peakHoldTimer > 0) {
-        state.peakHoldTimer -= dt;
-      } else {
-        state.peakIntensity = Math.max(state.smoothIntensity, state.peakIntensity - dt * 0.18);
-      }
+      state.peakIntensity = Math.max(state.smoothIntensity, state.peakIntensity - dt * 0.18);
     }
 
     const targetAlpha = state.faceDetected ? 1 : 0;
@@ -791,8 +973,8 @@
       state.circleRGB[c] += (targetRGB[c] - state.circleRGB[c]) * colorAlpha;
     }
 
-    const chartTime = state.mode === 'demo' ? (state.elapsedSec % 47) : state.elapsedSec;
-    if (state.mode === 'demo' && chartTime < state.lastSampleSec) {
+    const chartTime = state.elapsedSec;
+    if (state.mode === 'video' && state.lastSampleSec > 0 && chartTime < state.lastSampleSec - 0.5) {
       state.history = [];
       state.lastSampleSec = -1;
     }
@@ -824,119 +1006,25 @@
     return { w, h, dpr };
   }
 
-  function drawDemoStageAvatar(ctx, w, h, dt) {
-    const t = state.elapsedSec % 47;
-    if (t >= 38.0) {
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, w, h);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
-      ctx.font = '600 12px -apple-system, "PingFang SC", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('📷 00:38 摄像头已关闭 · 情绪余波仍在持续加载...', w * 0.5, h * 0.52);
-      return;
-    }
-
-    const rage = state.smoothRatios[5] + state.smoothRatios[4] * 0.6;
-    const pain = state.smoothRatios[6];
-    const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 10, w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
-    grad.addColorStop(0, rage > 0.35 ? 'rgba(90, 24, 28, 0.55)' : 'rgba(28, 38, 56, 0.55)');
-    grad.addColorStop(1, '#07090e');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-
-    const cx = state.targetHead.nx * w;
-    const cy = state.targetHead.ny * h;
-    const hr = Math.min(w, h) * state.targetHead.nr * 0.72;
-
-    ctx.save();
-    ctx.fillStyle = '#18202c';
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + hr * 1.65, hr * 1.45, hr * 0.85, 0, Math.PI, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = '#2d3748';
-    ctx.lineWidth = Math.max(5, hr * 0.14);
-    ctx.beginPath();
-    ctx.arc(cx, cy - hr * 0.05, hr * 1.04, Math.PI * 0.92, Math.PI * 2.08);
-    ctx.stroke();
-    ctx.fillStyle = '#252f3f';
-    ctx.beginPath();
-    ctx.roundRect(cx - hr * 1.16, cy - hr * 0.22, hr * 0.22, hr * 0.56, 6);
-    ctx.roundRect(cx + hr * 0.94, cy - hr * 0.22, hr * 0.22, hr * 0.56, 6);
-    ctx.fill();
-
-    const rTint = Math.round(46 + rage * 95 + pain * 40);
-    const gTint = Math.round(54 - rage * 12);
-    const bTint = Math.round(70 - rage * 18);
-    ctx.fillStyle = `rgb(${rTint}, ${gTint}, ${bTint})`;
-    ctx.beginPath();
-    ctx.arc(cx, cy, hr * 0.88, 0, Math.PI * 2);
-    ctx.fill();
-
-    const browTilt = rage > 0.3 ? 0.34 : (pain > 0.22 ? -0.26 : -0.06);
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 2.6;
-    ctx.lineCap = 'round';
-    [-1, 1].forEach((dir) => {
-      ctx.beginPath();
-      ctx.moveTo(cx + dir * hr * 0.16, cy - hr * 0.2 + browTilt * hr * 0.14);
-      ctx.lineTo(cx + dir * hr * 0.46, cy - hr * 0.2 - browTilt * hr * 0.14);
-      ctx.stroke();
-
-      ctx.fillStyle = '#f8fafc';
-      ctx.beginPath();
-      ctx.arc(cx + dir * hr * 0.31, cy - hr * 0.04, hr * (0.08 + rage * 0.03), 0, Math.PI * 2);
-      ctx.fill();
-    });
-
-    ctx.strokeStyle = '#f8fafc';
-    ctx.fillStyle = '#7f1d1d';
-    ctx.lineWidth = 2.6;
-    if (rage > 0.32) {
-      const openH = hr * (0.16 + rage * 0.22 + Math.abs(Math.sin(t * 16)) * 0.08);
-      ctx.beginPath();
-      ctx.ellipse(cx, cy + hr * 0.34, hr * 0.28, openH, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      const curve = (state.smoothRatios[3] - pain - state.smoothRatios[1] * 0.5) * hr * 0.25;
-      ctx.beginPath();
-      ctx.moveTo(cx - hr * 0.24, cy + hr * 0.34);
-      ctx.quadraticCurveTo(cx, cy + hr * 0.34 + curve, cx + hr * 0.24, cy + hr * 0.34);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
   function renderFaceOverlay(targetCtx, w, h, dt, isSnapshot = false) {
     const ctx = targetCtx;
     if (!isSnapshot) {
       ctx.clearRect(0, 0, w, h);
     }
 
-    if (state.mode === 'demo') {
-      if (state.demoVideoReady && dom.demoVideo && !dom.demoVideo.error && dom.demoVideo.readyState >= 2) {
-        return;
-      }
-      drawDemoStageAvatar(ctx, w, h, dt);
-    }
-
     if (state.faceAlpha < 0.02 || state.mode === 'idle') return;
 
+    const activeVideo = state.mode === 'live' ? dom.video : dom.demoVideo;
+    const isLive = state.mode === 'live';
     let targetX, targetY, targetR;
-    if (state.mode === 'live' && dom.video.videoWidth > 0) {
-      const vw = dom.video.videoWidth;
-      const vh = dom.video.videoHeight;
-      const scale = Math.max(w / vw, h / vh);
-      const rw = vw * scale;
-      const rh = vh * scale;
-      const ox = (w - rw) * 0.5;
-      const oy = (h - rh) * 0.5;
-      const isMirrored = state.facingMode !== 'environment';
+
+    if (activeVideo && activeVideo.videoWidth > 0) {
+      const rect = getVideoDisplayRect(activeVideo, w, h, isLive);
+      const isMirrored = isLive && state.facingMode !== 'environment';
       const mx = isMirrored ? (1 - state.targetHead.nx) : state.targetHead.nx;
-      targetX = ox + mx * rw;
-      targetY = oy + state.targetHead.ny * rh;
-      targetR = state.targetHead.nr * Math.min(rw, rh);
+      targetX = rect.ox + mx * rect.rw;
+      targetY = rect.oy + state.targetHead.ny * rect.rh;
+      targetR = state.targetHead.nr * Math.min(rect.rw, rect.rh);
     } else {
       targetX = state.targetHead.nx * w;
       targetY = state.targetHead.ny * h;
@@ -957,8 +1045,8 @@
       state.smoothHead.r += (targetR - state.smoothHead.r) * posAlpha;
     }
 
-    const cx = isSnapshot ? (state.smoothHead.x / dom.faceCanvas.clientWidth) * w : state.smoothHead.x;
-    const cy = isSnapshot ? (state.smoothHead.y / dom.faceCanvas.clientHeight) * h : state.smoothHead.y;
+    const cx = isSnapshot ? (state.smoothHead.x / Math.max(1, dom.faceCanvas.clientWidth)) * w : state.smoothHead.x;
+    const cy = isSnapshot ? (state.smoothHead.y / Math.max(1, dom.faceCanvas.clientHeight)) * h : state.smoothHead.y;
     const scaleFactor = isSnapshot ? (w / Math.max(1, dom.faceCanvas.clientWidth)) : 1;
     const r = Math.max(28 * scaleFactor, state.smoothHead.r * scaleFactor);
 
@@ -1058,7 +1146,7 @@
     const plotRight = padLeft + plotW;
     const plotBottom = padTop + plotH;
 
-    const nowT = state.mode === 'demo' ? (state.elapsedSec % 47) : state.elapsedSec;
+    const nowT = state.elapsedSec;
     let winStart = 0;
     let winEnd = 10;
     if (nowT > 10 && nowT <= 25) {
@@ -1257,9 +1345,9 @@
     }
   }
 
-  function captureBattleReport() {
+  async function captureBattleReport() {
     if (state.mode === 'idle') {
-      startDemoMode();
+      await startVideoAnalysis('./demo.mp4', '回马喷原片');
     }
     const W = 720;
     const H = 1280;
@@ -1274,40 +1362,20 @@
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, W, topH);
 
-    if (state.mode === 'live' && dom.video.videoWidth > 0) {
-      const vw = dom.video.videoWidth;
-      const vh = dom.video.videoHeight;
-      const scale = Math.max(W / vw, topH / vh);
-      const rw = vw * scale;
-      const rh = vh * scale;
-      const ox = (W - rw) * 0.5;
-      const oy = (topH - rh) * 0.5;
+    const activeVideo = state.mode === 'live' ? dom.video : dom.demoVideo;
+    const isLive = state.mode === 'live';
 
+    if (activeVideo && activeVideo.videoWidth > 0) {
+      const rect = getVideoDisplayRect(activeVideo, W, topH, isLive);
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, W, topH);
       ctx.clip();
-      if (state.facingMode !== 'environment') {
+      if (isLive && state.facingMode !== 'environment') {
         ctx.translate(W, 0);
         ctx.scale(-1, 1);
       }
-      ctx.drawImage(dom.video, ox, oy, rw, rh);
-      ctx.restore();
-    } else if (state.mode === 'demo' && state.demoVideoReady && dom.demoVideo && dom.demoVideo.videoWidth > 0) {
-      const vw = dom.demoVideo.videoWidth;
-      const vh = dom.demoVideo.videoHeight;
-      const srcH = (vh / vw > 1.35) ? Math.round(vh * 0.465) : vh;
-      const scale = Math.max(W / vw, topH / srcH);
-      const rw = vw * scale;
-      const rh = srcH * scale;
-      const ox = (W - rw) * 0.5;
-      const oy = (topH - rh) * 0.5;
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, W, topH);
-      ctx.clip();
-      ctx.drawImage(dom.demoVideo, 0, 0, vw, srcH, ox, oy, rw, rh);
+      ctx.drawImage(activeVideo, rect.ox, rect.oy, rect.rw, rect.rh);
       ctx.restore();
     }
 
@@ -1467,7 +1535,7 @@
     const dt = Math.min(0.1, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
     lastFrameMs = nowMs;
 
-    stepSimulationAndSmoothing(dt);
+    stepInferenceAndSmoothing(dt);
 
     const fDim = syncCanvasDPR(dom.faceCanvas);
     if (fDim.w > 0) {
@@ -1496,20 +1564,49 @@
 
   function bindEvents() {
     dom.btnStartCamera.addEventListener('click', () => startCamera(state.facingMode));
-    dom.btnStartDemo.addEventListener('click', () => startDemoMode());
+    dom.btnStartDemo.addEventListener('click', () => startVideoAnalysis('./demo.mp4', '回马喷原片'));
     dom.btnSwitchLive.addEventListener('click', () => startCamera(state.facingMode));
+
+    if (dom.btnStartUpload) dom.btnStartUpload.addEventListener('click', openVideoPicker);
+    if (dom.btnUploadVideo) dom.btnUploadVideo.addEventListener('click', openVideoPicker);
+    if (dom.videoFileInput) {
+      dom.videoFileInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) handleCustomVideoFile(file);
+      });
+    }
+
+    if (dom.hudShell) {
+      dom.hudShell.addEventListener('dragover', (e) => {
+        e.preventDefault();
+      });
+      dom.hudShell.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file && file.type.startsWith('video/')) {
+          handleCustomVideoFile(file);
+        }
+      });
+    }
+
     if (dom.btnDemoSound) {
       dom.btnDemoSound.addEventListener('click', toggleDemoSound);
     }
     if (dom.demoVideo) {
-      dom.demoVideo.addEventListener('loadedmetadata', adjustDemoVideoFraming);
+      dom.demoVideo.addEventListener('loadedmetadata', applyDemoVideoFit);
       dom.demoVideo.addEventListener('loadeddata', () => {
-        if (state.mode === 'demo') {
-          state.demoVideoReady = true;
-          adjustDemoVideoFraming();
+        if (state.mode === 'video') {
+          state.videoReady = true;
+          applyDemoVideoFit();
         }
       });
     }
+
+    document.addEventListener('pointerdown', () => {
+      if (state.mode === 'video' && !state.videoMediaSource) {
+        connectVideoAnalyserIfRunning();
+      }
+    }, { passive: true });
 
     dom.themePills.forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1524,12 +1621,7 @@
     dom.btnMic.addEventListener('click', toggleMicrophone);
     dom.btnFlip.addEventListener('click', () => {
       const nextFacing = state.facingMode === 'user' ? 'environment' : 'user';
-      if (state.mode === 'live') {
-        startCamera(nextFacing);
-      } else {
-        state.facingMode = nextFacing;
-        startCamera(nextFacing);
-      }
+      startCamera(nextFacing);
     });
     dom.btnCalibrate.addEventListener('click', calibrateBaselineNow);
     dom.btnSnap.addEventListener('click', captureBattleReport);
@@ -1562,7 +1654,7 @@
       dom.themePills.forEach((b) => b.classList.toggle('active', b.dataset.theme === state.themeId));
     }
     if (params.get('demo') === '1') {
-      startDemoMode();
+      startVideoAnalysis('./demo.mp4', '回马喷原片');
     }
   }
 
@@ -1572,6 +1664,7 @@
     bindEvents();
     registerPWA();
     requestAnimationFrame(mainLoop);
+    setTimeout(() => initFaceLandmarker(), 120);
   }
 
   bootstrap();

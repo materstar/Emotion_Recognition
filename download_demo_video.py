@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 download_demo_video.py
-从哔哩哔哩下载原视频 BV1PgmUzmECm (《GPT 6.3看玩机器回马喷Niko》，前 47 秒名场面)，
-精准裁剪出上半屏 4:3 主播真实摄像头画面（剥离下半屏旧面板以避免双层仪表盘重叠，保留完整原声），
-输出为体积轻量、支持手机秒开的 H.264 + AAC 流式文件 demo.mp4。
+从哔哩哔哩下载干净无内置面板的回马喷原直播切片 BV17MCBBCEun
+(《这是一个回马喷！玩机器下播前越想越气爆喷NiKo：真TM废物！拱门6-18跟条区一样！》，48s 4:3 完整摄像头画面)，
+不做任何画面裁剪，仅转码优化为支持移动端秒开流式加载的 H.264 + AAC (demo.mp4)，
+供前端端侧 MediaPipe 52 维微表情模型 + Web Audio 声纹引擎进行 100% 原生实时推理。
 """
 
 import argparse
@@ -12,7 +13,6 @@ import hashlib
 import http.cookiejar
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -22,8 +22,7 @@ import urllib.parse
 import urllib.request
 from functools import reduce
 
-BVID = "BV1PgmUzmECm"
-CLIP_DURATION_SEC = 47.0
+BVID = "BV17MCBBCEun"
 
 MIXIN_KEY_ENC_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -220,67 +219,15 @@ def fetch_via_ytdlp(bvid: str, work_dir: str):
     return None
 
 
-def probe_dimensions(ffprobe_bin: str, video_path: str):
-    cmd = [
-        ffprobe_bin, "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height",
-        "-of", "json",
-        video_path,
-    ]
-    out = subprocess.check_output(cmd).decode("utf-8")
-    streams = json.loads(out).get("streams") or []
-    return int(streams[0]["width"]), int(streams[0]["height"])
-
-
-def detect_top_webcam_crop(ffmpeg_bin: str, ffprobe_bin: str, raw_mp4: str):
-    vw, vh = probe_dimensions(ffprobe_bin, raw_mp4)
-    print(f"  [探测] 原视频分辨率: {vw}x{vh}")
-
-    y_skip = (int(vh * 0.20) // 2) * 2
-    h_rem = ((vh - y_skip) // 2) * 2
-    cmd = [
-        ffmpeg_bin, "-ss", "39.8", "-t", "3.5",
-        "-i", raw_mp4,
-        "-vf", f"crop={vw}:{h_rem}:0:{y_skip},cropdetect=16:2:0",
-        "-an", "-f", "null", "-",
-    ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    matches = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or "")
-
-    if matches:
-        cw, ch, cx, cy_rel = map(int, matches[-1])
-        cy = y_skip + cy_rel
-        print(f"  [探测] 40s 处下半屏仪表盘顶边检测结果: w={cw}, x={cx}, y_dash={cy}")
-        if cw >= int(vw * 0.22) and int(vh * 0.35) <= cy <= int(vh * 0.58):
-            top_w = (cw // 2) * 2
-            top_h = (cy // 2) * 2
-            print(f"  [裁剪] 锁定上半屏主播真实画面框: w={top_w}, h={top_h}, x={cx}, y=0")
-            return f"crop={top_w}:{top_h}:{cx}:0"
-
-    if vw <= vh:
-        top_w = (vw // 2) * 2
-        top_h = (int(vh * 0.422) // 2) * 2
-        cx = 0
-    else:
-        panel_w = min(vw, int(vh * 9 / 16))
-        top_w = (panel_w // 2) * 2
-        top_h = (int(vh * 0.422) // 2) * 2
-        cx = max(0, (vw - top_w) // 2)
-    print(f"  [裁剪] 使用 9:16 顶屏 4:3 标准框: w={top_w}, h={top_h}, x={cx}, y=0")
-    return f"crop={top_w}:{top_h}:{cx}:0"
-
-
-def build_demo_mp4(dest_mp4: str, bvid: str = BVID):
-    if os.path.exists(dest_mp4) and os.path.getsize(dest_mp4) > 200_000:
+def build_demo_mp4(dest_mp4: str, bvid: str = BVID, force: bool = False):
+    if not force and os.path.exists(dest_mp4) and os.path.getsize(dest_mp4) > 200_000:
         print(f"  [已就绪] {dest_mp4} ({os.path.getsize(dest_mp4) // 1024} KB)")
         return True
 
     ffmpeg_bin = shutil.which("ffmpeg")
-    ffprobe_bin = shutil.which("ffprobe")
     os.makedirs(os.path.dirname(os.path.abspath(dest_mp4)), exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="bili_demo_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="bili_clean_") as tmp_dir:
         raw_mp4 = None
         try:
             raw_mp4 = fetch_via_bilibili_api(bvid, tmp_dir, ffmpeg_bin)
@@ -294,29 +241,26 @@ def build_demo_mp4(dest_mp4: str, bvid: str = BVID):
             print("  [失败] 未能从 Bilibili 下载原视频。")
             return False
 
-        if ffmpeg_bin and ffprobe_bin:
-            crop_filter = detect_top_webcam_crop(ffmpeg_bin, ffprobe_bin, raw_mp4)
-            vf = f"{crop_filter},scale='min(540,iw)':-2"
+        if ffmpeg_bin:
             out_tmp = dest_mp4 + ".tmp.mp4"
             cmd = [
                 ffmpeg_bin, "-y",
-                "-ss", "0", "-t", str(CLIP_DURATION_SEC),
                 "-i", raw_mp4,
-                "-vf", vf,
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "24",
-                "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                "-vf", "scale='min(720,iw)':-2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2",
                 "-movflags", "+faststart",
                 out_tmp,
             ]
-            print("  [转码] 正在裁剪前 47s 主播原画并优化移动端流式加载...")
+            print("  [优化] 正在生成无裁剪完整流式 MP4 (保留完整画面与原声供端侧 AI 实时推理)...")
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             os.replace(out_tmp, dest_mp4)
         else:
-            print("  [提示] 未检测到本地 ffmpeg，直接保存完整原视频 MP4。")
+            print("  [完成] 直接保存完整无裁剪原视频 MP4。")
             shutil.copyfile(raw_mp4, dest_mp4)
 
     size_kb = os.path.getsize(dest_mp4) // 1024
-    print(f"=== 47s 原视频准备完成: {dest_mp4} ({size_kb} KB) ===")
+    print(f"=== 干净原视频素材准备完成: {dest_mp4} ({size_kb} KB) ===")
     return True
 
 
@@ -324,12 +268,13 @@ def main():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     default_out = os.path.join(base_dir, "public", "demo.mp4")
 
-    parser = argparse.ArgumentParser(description="下载并裁剪 Bilibili 47s 红温名场面原片")
+    parser = argparse.ArgumentParser(description="下载 Bilibili 干净视频素材供端侧 AI 实时情绪推理")
     parser.add_argument("-o", "--output", default=default_out, help="输出 MP4 路径")
     parser.add_argument("--bvid", default=BVID, help="Bilibili BV 号")
+    parser.add_argument("-f", "--force", action="store_true", help="强制重新下载覆盖已有文件")
     args = parser.parse_args()
 
-    ok = build_demo_mp4(args.output, args.bvid)
+    ok = build_demo_mp4(args.output, args.bvid, args.force)
     sys.exit(0 if ok else 1)
 
 

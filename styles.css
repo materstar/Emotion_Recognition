@@ -40,6 +40,7 @@ html, body {
   background: radial-gradient(circle at 50% 35%, rgba(68, 206, 155, 0.08), transparent 62%), var(--bg-outer);
 }
 
+/* 9:16 核心视窗：大屏居中投屏，移动端铺满全屏 */
 #hud-shell {
   position: relative;
   width: 100%;
@@ -61,6 +62,7 @@ html, body {
   }
 }
 
+/* ================= 上半屏：前置摄像头与人脸圆圈层 ================= */
 #camera-stage {
   position: relative;
   width: 100%;
@@ -74,7 +76,7 @@ html, body {
   height: 100%;
   object-fit: cover;
   display: block;
-  transform: scaleX(-1);
+  transform: scaleX(-1); /* 前置自拍默认镜像，后置时通过 class 取消 */
 }
 
 #camera-video.no-mirror {
@@ -99,6 +101,7 @@ html, body {
   pointer-events: none;
 }
 
+/* 顶部悬浮操作栏（兼容刘海屏 safe-area） */
 #top-controls {
   position: absolute;
   top: max(8px, env(safe-area-inset-top));
@@ -127,9 +130,9 @@ html, body {
   border: none;
   background: transparent;
   color: rgba(243, 244, 246, 0.72);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 5px 9px;
+  padding: 5px 8px;
   border-radius: 999px;
   cursor: pointer;
   transition: all 0.18s ease;
@@ -145,13 +148,13 @@ html, body {
 .action-btns {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .icon-btn {
   appearance: none;
-  width: 31px;
-  height: 31px;
+  width: 29px;
+  height: 29px;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.15);
   background: rgba(14, 18, 26, 0.72);
@@ -161,7 +164,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 13px;
   cursor: pointer;
   transition: transform 0.14s ease, background 0.18s ease, border-color 0.18s ease;
 }
@@ -180,6 +183,7 @@ html, body {
   background: rgba(68, 206, 155, 0.22);
 }
 
+/* 引擎状态小胶囊 */
 .engine-badge {
   position: absolute;
   left: 10px;
@@ -229,6 +233,7 @@ html, body {
   50% { opacity: 1; transform: scale(1.15); }
 }
 
+/* 启动引导浮层 */
 .start-overlay {
   position: absolute;
   inset: 0;
@@ -306,6 +311,9 @@ html, body {
 
 .secondary-row {
   margin-top: 8px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
 }
 
 .ghost-cta {
@@ -315,10 +323,11 @@ html, body {
   background: rgba(255, 255, 255, 0.05);
   color: #d1d5db;
   border-radius: 10px;
-  padding: 8px 12px;
-  font-size: 12px;
+  padding: 8px 8px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .ghost-cta:hover {
@@ -380,6 +389,7 @@ html, body {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
 
+/* ================= 下半屏：1:1 原视频遥测仪表盘 ================= */
 #telemetry-panel {
   flex: 1 1 53.5%;
   min-height: 0;
@@ -391,6 +401,7 @@ html, body {
   gap: 8px;
 }
 
+/* 1. 情绪强度条 */
 .intensity-row {
   display: flex;
   align-items: center;
@@ -429,6 +440,7 @@ html, body {
   overflow: hidden;
 }
 
+/* 渐变贯穿全轨道宽度，按当前百分比 clip-path 精确裁切展现绿->黄->橙->红 */
 .intensity-fill {
   width: 100%;
   height: 100%;
@@ -458,6 +470,7 @@ html, body {
   letter-spacing: 0.02em;
 }
 
+/* 2. 2×5 十维情绪占比网格 */
 .emotion-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -509,6 +522,7 @@ html, body {
   line-height: 1.15;
 }
 
+/* 3. 100% 堆叠面积图 */
 .chart-container {
   position: relative;
   flex: 1 1 auto;
@@ -522,6 +536,7 @@ html, body {
   height: 100%;
 }
 
+/* ================= 模态弹窗 (扫码 / 战报长图) ================= */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -672,6 +687,7 @@ html, body {
   display: none !important;
 }
 
+/* 超窄屏字体微调，确保“恨铁不成钢”五字永不换行 */
 @media (max-width: 375px) {
   .emo-name {
     font-size: 10.5px;

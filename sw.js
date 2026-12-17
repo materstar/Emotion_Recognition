@@ -1,4 +1,4 @@
-const CACHE_NAME = 'emotion-hud-v2';
+const CACHE_NAME = 'emotion-hud-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -29,6 +29,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+  // 让浏览器原生媒体管道直接处理 MP4 与 HTTP Range (206) 请求，确保 iOS Safari 视频与原声 100% 流畅播放
   if (req.headers.has('range') || url.pathname.endsWith('.mp4')) {
     return;
   }

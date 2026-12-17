@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="实时情绪分析" />
-  <title>AI 实时情绪分析仪 · 前置微表情遥测</title>
+  <title>AI 实时情绪分析仪 · 端侧微表情与声纹遥测</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
@@ -15,9 +15,9 @@
 </head>
 <body>
   <div id="app-backdrop">
-    <!-- 9:16 主遥测视窗（手机端自动全屏，电脑/大屏投影自动居中 9:16 比例） -->
+    <!-- 9:16 主遥测视窗（手机端自动全屏，电脑/大屏投影自动居中 9:16 比例，支持直接拖入任意视频分析） -->
     <main id="hud-shell">
-      <!-- 上半屏：前置摄像头实时画面 + 动态变色人脸追踪圆圈与折线气泡 -->
+      <!-- 上半屏：前置摄像头或任意视频画面 + 端侧实时人脸追踪变色圆圈与折线气泡 -->
       <section id="camera-stage">
         <video
           id="camera-video"
@@ -38,16 +38,20 @@
           preload="metadata"
         ></video>
         <canvas id="face-overlay-canvas"></canvas>
+        <input id="video-file-input" type="file" accept="video/*" class="hidden" />
 
         <!-- 顶部悬浮轻量化控制栏 -->
         <header id="top-controls">
           <div class="theme-pills" role="tablist" aria-label="情绪标签主题切换">
-            <button class="theme-pill active" data-theme="meme" title="原视频同款十维标签">🔥 红温</button>
+            <button class="theme-pill active" data-theme="meme" title="红温破防十维标签">🔥 红温</button>
             <button class="theme-pill" data-theme="campus" title="课堂/早八大学生精神状态">🎓 早八</button>
             <button class="theme-pill" data-theme="psych" title="标准心理学 FACS 微表情">🧠 心理</button>
           </div>
           <div class="action-btns">
-            <button id="btn-mic" class="icon-btn" title="开启/关闭麦克风声压红温加成" aria-label="麦克风声压联动">
+            <button id="btn-upload-video" class="icon-btn" title="导入任意本地视频进行端侧实时微表情+声纹分析" aria-label="导入任意视频分析">
+              <span class="btn-glyph">📂</span>
+            </button>
+            <button id="btn-mic" class="icon-btn" title="摄像头模式下开启/关闭麦克风声压联动" aria-label="麦克风声压联动">
               <span class="btn-glyph">🎤</span>
             </button>
             <button id="btn-flip" class="icon-btn" title="切换前/后置摄像头（可拍同学）" aria-label="切换前后摄像头">
@@ -71,42 +75,43 @@
           <span id="engine-text">端侧引擎准备就绪</span>
         </div>
 
-        <!-- 初始启动引导层（点击启用前置摄像头或观看 47s 名场面演示） -->
+        <!-- 初始启动引导层（支持前置摄像头、内置回马喷干净原片、或导入任意视频实时推理） -->
         <div id="start-overlay" class="start-overlay">
           <div class="start-card">
             <div class="start-tag">ON-DEVICE 60FPS · 零云端上传</div>
             <h1 class="start-title">实时情绪遥测仪</h1>
-            <p class="start-desc">启用手机前置摄像头，本地实时解析 52 项面部肌肉微表情与情绪曲线</p>
+            <p class="start-desc">端侧原生实时推理 52 项面部微表情与音频声纹，支持前置自拍或导入任意视频直接分析</p>
             <button id="btn-start-camera" class="primary-cta">
               <span>📷 启用前置摄像头</span>
             </button>
             <div class="secondary-row">
-              <button id="btn-start-demo" class="ghost-cta">🎬 播放 47s 红温名场面原片</button>
+              <button id="btn-start-demo" class="ghost-cta">🎬 回马喷原片分析</button>
+              <button id="btn-start-upload" class="ghost-cta">📂 导入任意视频</button>
             </div>
             <p id="env-warning" class="env-warning hidden"></p>
           </div>
         </div>
 
-        <!-- 演示模式底部控制按钮（原声开关 + 切回真机前置摄像头） -->
+        <!-- 视频实时分析模式底部悬浮按钮（原声开关 + 换视频 + 切回真机前置摄像头） -->
         <button id="btn-demo-sound" class="floating-sound-btn hidden">
           🔊 原声开启
         </button>
         <button id="btn-switch-live" class="floating-live-btn hidden">
-          📷 切换真机前置摄像头
+          📷 切换前置摄像头
         </button>
       </section>
 
-      <!-- 下半屏：1:1 复刻原视频暗色遥测仪表盘 -->
+      <!-- 下半屏：暗色实时遥测仪表盘 -->
       <section id="telemetry-panel">
         <!-- 1. 顶部情绪强度渐变胶囊条 + 峰值保持白线 + 计时器 -->
         <div class="intensity-row">
           <div class="intensity-left">
             <span class="intensity-label">情绪强度</span>
-            <span id="intensity-pct" class="intensity-pct">24%</span>
+            <span id="intensity-pct" class="intensity-pct">16%</span>
           </div>
           <div class="intensity-track" aria-label="情绪强度进度条">
             <div id="intensity-clip" class="intensity-fill"></div>
-            <div id="intensity-peak" class="intensity-peak" style="left: 24%;"></div>
+            <div id="intensity-peak" class="intensity-peak" style="left: 16%;"></div>
           </div>
           <div id="timer-text" class="timer-text">00:00 / LIVE</div>
         </div>
@@ -137,8 +142,8 @@
       <div id="https-tip-box" class="tip-box">
         <strong>💡 现场使用小贴士：</strong>
         <ul>
-          <li><strong>手机浏览器权限要求</strong>：iOS Safari 与安卓浏览器要求在 <code>https://</code> 链接下才能开启前置摄像头（本地电脑 <code>localhost</code> 不受限）。</li>
-          <li><strong>微信扫码提示</strong>：若微信内置网页拦截摄像头权限，请点击右上角 <code>···</code> 选择<strong>「在默认浏览器 / Safari 中打开」</strong>。</li>
+          <li><strong>任意视频实时分析</strong>：点击顶部 <code>📂</code>（或直接把视频拖入网页），即可对任意本地视频运行实时人脸追踪与情绪分析，全程零上传。</li>
+          <li><strong>手机前置摄像头</strong>：iOS Safari 与安卓浏览器在当前 <code>https://</code> 链接下可直接授权前置摄像头；若微信内拦截，请点右上角 <code>···</code> 在默认浏览器中打开。</li>
           <li><strong>像原生 App 一样安装</strong>：在 Safari 点底部「分享 → 添加到主屏幕」，或在安卓 Chrome 点「安装应用」，即可全屏独立运行！</li>
         </ul>
       </div>
