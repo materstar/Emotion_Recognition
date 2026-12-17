@@ -41,6 +41,8 @@ jobs:
           if [ -f demo.mp4 ]; then
             cp demo.mp4 _site/demo.mp4
           else
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+            rm -f _site/demo.mp4
             python3 download_demo_video.py -o _site/demo.mp4
           fi
           ls -lh _site/demo.mp4
